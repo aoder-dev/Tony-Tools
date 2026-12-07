@@ -108,7 +108,7 @@ try {
     }
 
     $forbidden = @($payloadEntries | Where-Object {
-        $_ -match '(^|/)(README\.md|check\.ps1|package\.ps1|\.debug|dist)(/|$)' -or
+        $_ -match '(^|/)(README\.md|[^/]+\.ps1|\.debug|dist|assets)(/|$)' -or
         $_ -match '(^|/)ref-[^/]*$'
     })
     if ($forbidden.Count -gt 0) {
@@ -173,7 +173,7 @@ try {
         }
 
         $forbidden = @($entries | Where-Object {
-            $_ -match '(^|/)(README\.md|check\.ps1|package\.ps1|\.debug|dist)(/|$)' -or
+            $_ -match '(^|/)(README\.md|[^/]+\.ps1|\.debug|dist|assets)(/|$)' -or
             $_ -match '(^|/)ref-[^/]*$'
         })
         if ($forbidden.Count -gt 0) {

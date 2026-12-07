@@ -1,0 +1,65 @@
+name: Release
+
+# Builds the runtime zip for a release, and signs a .zxp when the owner's
+# certificate is available as repository secrets. Without the secrets the job
+# still succeeds with the unsigned zip and prints a warning; it never invents
+# or fabricates a certificate.
+on:
+  release:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to attach the assets to
+        required: true
+        default: v1.1.0
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build runtime zip
+        shell: pwsh
+        run: ./package.ps1 -OutputDirectory dist
+
+      - name: Download ZXPSignCmd
+        if: ${{ secrets.CERT_P12_BASE64 != '' }}
+        shell: pwsh
+        run: |
+          $url = 'https://github.com/Adobe-CEP/CEP-Resources/raw/master/ZXPSignCMD/4.1.3/win64/ZXPSignCmd.exe'
+          New-Item -ItemType Directory -Path tools -Force | Out-Null
+          Invoke-WebRequest -Uri $url -OutFile tools/ZXPSignCmd.exe
+
+      - name: Sign the .zxp
+        if: ${{ secrets.CERT_P12_BASE64 != '' && secrets.CERT_PASSWORD != '' }}
+        shell: pwsh
+        env:
+          CERT_P12_BASE64: ${{ secrets.CERT_P12_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.CERT_PASSWORD }}
+        run: |
+          $p12 = Join-Path $env:RUNNER_TEMP 'cert.p12'
+          [IO.File]::WriteAllBytes($p12, [Convert]::FromBase64String($env:CERT_P12_BASE64))
+          ./package.ps1 -Sign -CertificatePath $p12 -CertificatePassword $env:CERT_PASSWORD `
+            -ZXPSignCmdPath (Resolve-Path tools/ZXPSignCmd.exe) -TimestampUrl http://timestamp.digicert.com
+
+      - name: Explain the unsigned .zxp
+        if: ${{ secrets.CERT_P12_BASE64 == '' || secrets.CERT_PASSWORD == '' }}
+        shell: pwsh
+        run: |
+          Write-Warning 'CERT_P12_BASE64 / CERT_PASSWORD are not set, so no signed .zxp was built.'
+          Write-Warning 'Only the unsigned zip is attached. Signing needs the certificate owner''s .p12 and password.'
+
+      - name: Attach release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.release.tag_name || inputs.tag }}
+          files: |
+            dist/Tony-Tools-*.zip
+            dist/Tony-Tools-*.zxp
+          fail_on_unmatched_files: false
