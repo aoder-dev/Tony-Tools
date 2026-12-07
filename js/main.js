@@ -5,15 +5,38 @@
 (function () {
     "use strict";
 
+    var PANEL_VERSION = "1.1.0";
+    var HOST_CALL_TIMEOUT_MS = 20000;
+
     var cs = new CSInterface();
     var busy = false;
+    var hostState = { inHost: false, appName: "", appVersion: "", pinged: false };
 
     // ---------------- host bridge ----------------
+    // A second click while a host call is running gets a toast (never a silent
+    // drop), the panel dims its action buttons, and a hung script times out.
     function callHost(script, cb) {
-        if (busy) return;
+        if (busy) {
+            toast("Still working", "warn", "Wait for the current After Effects operation to finish.");
+            return;
+        }
         busy = true;
-        cs.evalScript(script, function (result) {
+        document.body.classList.add("host-busy");
+        var settled = false;
+        var timer = setTimeout(function () {
+            if (settled) return;
+            settled = true;
             busy = false;
+            document.body.classList.remove("host-busy");
+            toast("After Effects did not answer", "error",
+                "The script timed out after " + Math.round(HOST_CALL_TIMEOUT_MS / 1000) + "s. Reload Script and try again.");
+        }, HOST_CALL_TIMEOUT_MS);
+        cs.evalScript(script, function (result) {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            busy = false;
+            document.body.classList.remove("host-busy");
             var r = (result || "").trim();
             if (r === CSInterface.EVAL_SCRIPT_ERROR) {
                 toast("Script error", "error", "ExtendScript failed to run. Reload Script and check the comp.");
@@ -24,6 +47,57 @@
     }
 
     function isErr(r) { return /^error[:\s]/i.test((r || "").trim()); }
+
+    // Build a safe double-quoted JS string literal for evalScript.
+    function jsString(s) {
+        return '"' + String(s).replace(/\\/g, "\\\\").replace(/"/g, '\\"')
+            .replace(/\r/g, "\\r").replace(/\n/g, "\\n") + '"';
+    }
+
+    // Host connection: CSInterface.getHostEnvironment plus a ping() round trip.
+    function setHostBanner(visible, message) {
+        var banner = $id("host-banner");
+        if (message) banner.querySelector("span").textContent = message;
+        banner.classList.toggle("hidden", !visible);
+    }
+
+    function detectHost() {
+        var hasCep = !!(window.__adobe_cep__ && typeof window.__adobe_cep__.evalScript === "function");
+        if (!hasCep) {
+            hostState.inHost = false;
+            setHostBanner(true, "Not running inside After Effects - panel preview only. Host tools are unavailable.");
+            $id("status-text").textContent = "NO HOST // BROWSER PREVIEW";
+            $id("host-info").textContent = "Not running inside After Effects (window.__adobe_cep__ is unavailable).";
+            document.body.classList.add("no-host");
+            return;
+        }
+        var env = null;
+        try { env = cs.getHostEnvironment(); } catch (eEnv) { env = null; }
+        hostState.inHost = !!env;
+        hostState.appName = env && env.appName ? String(env.appName) : "";
+        hostState.appVersion = env && env.appVersion ? String(env.appVersion) : "";
+        if (env) {
+            document.body.classList.remove("no-host");
+            setHostBanner(false);
+            $id("status-text").textContent = "AE " + hostState.appVersion + " // CONNECTING";
+        } else {
+            setHostBanner(true, "CEP is present but After Effects did not report a host environment. Reload Script.");
+            $id("status-text").textContent = "HOST // UNKNOWN";
+        }
+        $id("host-info").textContent = "Host: " + (hostState.appName || "unknown") + " " + (hostState.appVersion || "");
+        cs.evalScript("ping()", function (r) {
+            var ok = String(r || "").trim() === "pong";
+            hostState.pinged = ok;
+            if (ok) {
+                $id("status-text").textContent = env ? "AE " + hostState.appVersion + " // ONLINE" : "AE // ONLINE";
+                $id("host-info").textContent = "Host: " + (hostState.appName || "unknown") + " " + (hostState.appVersion || "") + " (ping ok)";
+            } else {
+                $id("status-text").textContent = env ? "AE " + hostState.appVersion + " // SCRIPT ERROR" : "HOST // OFFLINE";
+                $id("host-info").textContent = "Host: " + (hostState.appName || "unknown") + " " + (hostState.appVersion || "") + " (ping failed)";
+                if (env) setHostBanner(true, "Connected to CEP but the host script did not answer. Reload Script, then check Window > Extensions.");
+            }
+        });
+    }
 
     // ---------------- toasts ----------------
     function toast(title, type, description) {
@@ -125,8 +199,8 @@
 
     function applyTheme(name, accentOverride, darknessOverride) {
         var t = THEMES[name] || THEMES.charcoal;
-        document.body.classList.remove("theme-midnight", "theme-high-contrast");
-        if (name === "midnight") document.body.classList.add("theme-midnight");
+        // Themes are applied through the CSS variables; the old theme-* class
+        // toggles were overridden by those inline variables and did nothing.
         applyAccent(accentOverride || t.accent);
         applyDarkness(darknessOverride !== undefined ? darknessOverride : t.darkness);
         try { localStorage.setItem("aelt_theme2", JSON.stringify({ theme: name, accent: accentOverride || t.accent, darkness: darknessOverride !== undefined ? darknessOverride : t.darkness })); } catch (e) {}
@@ -166,41 +240,142 @@
         }
     } catch (e) {}
 
-    // cache dialog (Node fs via CEP)
-    $id("btn-cache").addEventListener("click", function () { $id("dlg-cache").classList.remove("hidden"); });
-    $id("btn-close-cache").addEventListener("click", function () { $id("dlg-cache").classList.add("hidden"); });
-    $id("btn-do-clear-cache").addEventListener("click", function () {
+    // ---------------- cache dialog (Adobe Media Cache only, via CEP Node) ----------------
+    // Reads a directory in a way that works on CEP 9 (Node 8.6, no withFileTypes).
+    function readDirEntries(fs, path, dir) {
+        var out = [];
+        var entries = null;
+        try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) { entries = null; }
+        if (entries && entries.length && typeof entries[0].isDirectory === "function") {
+            for (var i = 0; i < entries.length; i++) {
+                out.push({ name: entries[i].name, isDir: entries[i].isDirectory(), isFile: entries[i].isFile() });
+            }
+            return out;
+        }
+        var names = [];
+        try { names = fs.readdirSync(dir); } catch (e2) { return out; }
+        for (var n = 0; n < names.length; n++) {
+            var full = path.join(dir, names[n]);
+            try {
+                var st = fs.statSync(full);
+                out.push({ name: names[n], isDir: st.isDirectory(), isFile: st.isFile() });
+            } catch (e3) { /* skip entries we cannot stat */ }
+        }
+        return out;
+    }
+
+    function getNode() {
         var req = window.require || (window.cep_node && window.cep_node.require);
-        if (!req) { toast("Node not available", "error", "Enable Node in the CEP manifest to clear the disk cache."); return; }
-        var fs = req("fs"), path = req("path"), os = req("os");
-        var home = os.homedir();
-        var roots = [$id("chk-cache-all").checked
-            ? ["AppData/Local/Temp", "AppData/Roaming/Adobe/After Effects"]
-            : ["AppData/Roaming/Adobe/After Effects"]];
-        var freed = 0, items = 0;
-        function scan(dir, depth) {
+        if (!req) return null;
+        try { return { fs: req("fs"), path: req("path"), os: req("os") }; } catch (e) { return null; }
+    }
+
+    var cacheState = { roots: [], items: [], bytes: 0 };
+
+    function mediaCacheRoots(path, os) {
+        var appData = "";
+        try { appData = process.env.APPDATA || ""; } catch (eEnv) {}
+        if (!appData) { try { appData = path.join(os.homedir(), "AppData", "Roaming"); } catch (eHome) { appData = ""; } }
+        if (!appData) return [];
+        return [
+            path.join(appData, "Adobe", "Common", "Media Cache"),
+            path.join(appData, "Adobe", "Common", "Media Cache Files")
+        ];
+    }
+
+    function scanMediaCache() {
+        cacheState = { roots: [], items: [], bytes: 0 };
+        var node = getNode();
+        var list = $id("cache-list");
+        if (!node) {
+            list.className = "status-box warn";
+            list.textContent = "Node is not available in CEP, so the Media Cache cannot be scanned.";
+            return;
+        }
+        var fs = node.fs, path = node.path;
+        cacheState.roots = mediaCacheRoots(path, node.os);
+        function walk(dir, depth, items) {
             if (depth > 3) return;
-            var entries;
-            try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) { return; }
+            var entries = readDirEntries(fs, path, dir);
             for (var i = 0; i < entries.length; i++) {
                 var full = path.join(dir, entries[i].name);
-                if (/cache/i.test(entries[i].name) && entries[i].isFile()) {
-                    try { var st = fs.statSync(full); freed += st.size; fs.unlinkSync(full); items++; } catch (e2) {}
-                } else if (entries[i].isDirectory()) {
-                    scan(full, depth + 1);
-                }
+                if (entries[i].isDir) items.push({ path: full, isDir: true });
+                else if (entries[i].isFile) items.push({ path: full, isDir: false });
+                if (entries[i].isDir) walk(full, depth + 1, items);
             }
         }
-        for (var r = 0; r < roots.length; r++) {
-            for (var c = 0; c < roots[r].length; c++) scan(path.join(home, roots[r][c]), 0);
+        var foundRoots = 0;
+        for (var r = 0; r < cacheState.roots.length; r++) {
+            if (!fs.existsSync(cacheState.roots[r])) continue;
+            foundRoots++;
+            walk(cacheState.roots[r], 0, cacheState.items);
+        }
+        if (!foundRoots) {
+            list.className = "status-box warn";
+            list.textContent = "No Adobe Media Cache folders found under %APPDATA%\\Adobe\\Common.";
+            return;
+        }
+        for (var i2 = 0; i2 < cacheState.items.length; i2++) {
+            try { cacheState.bytes += fs.statSync(cacheState.items[i2].path).size; } catch (eS) {}
+        }
+        renderCacheList();
+    }
+
+    function renderCacheList() {
+        var list = $id("cache-list");
+        if (!cacheState.items.length) {
+            list.className = "status-box info";
+            list.textContent = "Adobe's Media Cache folders are empty - nothing to clear.";
+            return;
+        }
+        var names = [];
+        for (var i = 0; i < cacheState.items.length && i < 6; i++) {
+            names.push(cacheState.items[i].path.replace(/^.*[\\/]/, ""));
+        }
+        list.className = "status-box info";
+        list.innerHTML = "<b>" + cacheState.items.length + " item(s), " + (cacheState.bytes / 1048576).toFixed(1) + " MB</b><br/>" +
+            escapeHtml(names.join(", ")) + (cacheState.items.length > names.length ? ", ..." : "");
+    }
+
+    $id("btn-cache").addEventListener("click", function () {
+        $id("dlg-cache").classList.remove("hidden");
+        scanMediaCache();
+    });
+    $id("btn-close-cache").addEventListener("click", function () { $id("dlg-cache").classList.add("hidden"); });
+    $id("btn-do-clear-cache").addEventListener("click", function () {
+        var node = getNode();
+        if (!node) { toast("Node not available", "error", "Enable Node in the CEP manifest to clear the disk cache."); return; }
+        var fs = node.fs;
+        // Deepest paths first so directories empty out before they are removed.
+        var items = cacheState.items.slice(0).sort(function (a, b) { return b.path.length - a.path.length; });
+        var removed = 0, skipped = 0, freed = 0;
+        for (var i = 0; i < items.length; i++) {
+            try {
+                var st = fs.statSync(items[i].path);
+                if (st.isDirectory()) {
+                    fs.rmdirSync(items[i].path);
+                } else {
+                    fs.unlinkSync(items[i].path);
+                    freed += st.size;
+                }
+                removed++;
+            } catch (e) {
+                // locked or still in use: leave it alone
+                skipped++;
+            }
         }
         $id("dlg-cache").classList.add("hidden");
-        if (items > 0) toast("Cache cleared", "success", "Removed " + items + " item(s), freed " + (freed / 1048576).toFixed(1) + " MB.");
-        else toast("No cache found", "info", "No removable AE disk cache was found.");
+        scanMediaCache();
+        if (removed > 0) toast("Media Cache cleared", "success", "Removed " + removed + " item(s), freed " + (freed / 1048576).toFixed(1) + " MB." + (skipped ? " Skipped " + skipped + " locked item(s)." : ""));
+        else toast(skipped ? "Media Cache busy" : "Media Cache empty", "info", skipped ? skipped + " item(s) are locked by another process. Close After Effects and try again." : "Nothing to clear.");
     });
+
+    // Host state first, so the status bar and banner are real before any call.
+    detectHost();
 
     // ---------------- stats ----------------
     function refreshStats() {
+        if (!hostState.inHost) return;
         callHost("getCompStats()", function (r) {
             if (isErr(r)) { toast("Stats failed", "error", r); return; }
             try {
@@ -285,8 +460,108 @@
         });
     });
 
+    // ---------------- layer tools ----------------
+    $id("btn-unprecompose").addEventListener("click", function () {
+        callHost("unprecomposeSelected()", function (r) {
+            if (isErr(r)) toast("Unprecompose failed", "error", r); else toast("Unprecompose", "success", r);
+            refreshStats();
+        });
+    });
+    $id("btn-precompose-each").addEventListener("click", function () {
+        callHost("precomposeEachSelected()", function (r) {
+            if (isErr(r)) toast("Pre-compose each failed", "error", r); else toast("Pre-compose each", "success", r);
+            refreshStats();
+        });
+    });
+    $id("btn-merge-layers").addEventListener("click", function () {
+        callHost("mergeSelectedLayers()", function (r) {
+            if (isErr(r)) toast("Merge failed", "error", r); else toast("Merge layers", "success", r);
+            refreshStats();
+        });
+    });
+
+    // ---------------- text utilities ----------------
+    $id("btn-center-text").addEventListener("click", function () {
+        callHost("centerTextLayers()", function (r) {
+            if (isErr(r)) toast("Center text failed", "error", r); else toast("Text centered", "success", r);
+            refreshStats();
+        });
+    });
+    $id("btn-fit-text").addEventListener("click", function () {
+        callHost("fitTextLayersToTitleSafe()", function (r) {
+            if (isErr(r)) toast("Fit text failed", "error", r); else toast("Title safe", "success", r);
+            refreshStats();
+        });
+    });
+    $id("btn-copy-text-style").addEventListener("click", function () {
+        callHost("copyTextStyle()", function (r) {
+            if (isErr(r)) toast("Copy text style failed", "error", r); else toast("Text style copied", "success", r);
+            refreshStats();
+        });
+    });
+
     // ---------------- user presets ----------------
     var presets = [];
+    var PRESET_FAVS_KEY = "aelt_preset_favs";
+    var PRESET_RECENTS_KEY = "aelt_preset_recents";
+
+    function readStoredList(key) {
+        try {
+            var v = JSON.parse(localStorage.getItem(key));
+            return v instanceof Array ? v : [];
+        } catch (e) { return []; }
+    }
+
+    function writeStoredList(key, list) {
+        try { localStorage.setItem(key, JSON.stringify(list)); } catch (e) {}
+    }
+
+    function toggleFavourite(path) {
+        var favs = readStoredList(PRESET_FAVS_KEY);
+        var at = favs.indexOf(path);
+        if (at >= 0) favs.splice(at, 1); else favs.unshift(path);
+        writeStoredList(PRESET_FAVS_KEY, favs.slice(0, 50));
+    }
+
+    function pushRecent(path) {
+        var recents = readStoredList(PRESET_RECENTS_KEY);
+        var at = recents.indexOf(path);
+        if (at >= 0) recents.splice(at, 1);
+        recents.unshift(path);
+        writeStoredList(PRESET_RECENTS_KEY, recents.slice(0, 8));
+    }
+
+    // Favourites, recents, then category groups. Categories come from the folder
+    // structure on every scan, so the grouping survives a refresh.
+    function presetGroups(filtered) {
+        var favs = readStoredList(PRESET_FAVS_KEY);
+        var recents = readStoredList(PRESET_RECENTS_KEY);
+        var byPath = {}, shown = {}, groups = [];
+        for (var i = 0; i < filtered.length; i++) byPath[filtered[i].fullPath] = filtered[i];
+        function addGroup(title, paths) {
+            var items = [];
+            for (var p = 0; p < paths.length; p++) {
+                var item = byPath[paths[p]];
+                if (!item || shown[item.fullPath]) continue;
+                shown[item.fullPath] = true;
+                items.push(item);
+            }
+            if (items.length) groups.push({ title: title, items: items });
+        }
+        addGroup("Favourites", favs);
+        addGroup("Recent", recents);
+        var cats = {}, names = [];
+        for (var j = 0; j < filtered.length; j++) {
+            var pr = filtered[j];
+            if (shown[pr.fullPath]) continue;
+            var cat = pr.category || "User";
+            if (!cats[cat]) { cats[cat] = []; names.push(cat); }
+            cats[cat].push(pr);
+        }
+        names.sort();
+        for (var c = 0; c < names.length; c++) groups.push({ title: names[c], items: cats[names[c]] });
+        return groups;
+    }
 
     function renderPresets() {
         var q = $id("preset-search").value.trim().toLowerCase();
@@ -303,61 +578,90 @@
             list.innerHTML = '<div class="empty-note">No presets match search</div>';
             return;
         }
+        var groups = presetGroups(filtered);
+        var favs = readStoredList(PRESET_FAVS_KEY);
         var html = "";
-        for (var i = 0; i < filtered.length; i++) {
-            var p = filtered[i];
-            html += '<div class="preset-item" data-path="' + escapeHtml(p.fullPath) + '">' +
-                '<span class="truncate">' + escapeHtml(p.name) + "</span>" +
-                '<span class="preset-cat">' + escapeHtml(p.category || "") + "</span></div>";
+        for (var g = 0; g < groups.length; g++) {
+            html += '<div class="preset-group">' + escapeHtml(groups[g].title) + "</div>";
+            for (var i = 0; i < groups[g].items.length; i++) {
+                var p = groups[g].items[i];
+                var isFav = favs.indexOf(p.fullPath) >= 0;
+                html += '<div class="preset-item" data-path="' + escapeHtml(p.fullPath) + '">' +
+                    '<span class="preset-fav' + (isFav ? " active" : "") + '" data-fav-path="' + escapeHtml(p.fullPath) + '" title="Favourite">★</span>' +
+                    '<span class="truncate">' + escapeHtml(p.name) + "</span>" +
+                    '<span class="preset-cat">' + escapeHtml(p.category || "") + "</span></div>";
+            }
         }
         list.innerHTML = html;
+        var stars = list.querySelectorAll(".preset-fav");
+        for (var s = 0; s < stars.length; s++) {
+            stars[s].addEventListener("click", function (ev) {
+                ev.stopPropagation();
+                toggleFavourite(String(this.getAttribute("data-fav-path")));
+                renderPresets();
+            });
+        }
         var items = list.querySelectorAll(".preset-item");
-        for (var j = 0; j < items.length; j++) {
-            items[j].addEventListener("click", function () {
-                var p = String(this.getAttribute("data-path")).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-                callHost('applyPresetPathToSelectedLayers("' + p + '")', function (r) {
+        for (var k = 0; k < items.length; k++) {
+            items[k].addEventListener("click", function () {
+                var path = String(this.getAttribute("data-path"));
+                pushRecent(path);
+                renderPresets();
+                callHost("applyPresetPathToSelectedLayers(" + jsString(path) + ")", function (r) {
                     if (isErr(r)) toast("Could not apply preset", "error", r); else toast("Preset applied", "success", r);
                 });
             });
         }
     }
 
+    // Probe both the normal profile and OneDrive Documents for AE's folders.
+    function presetCandidateFolders(path, os) {
+        var homes = [];
+        function addHome(h) { if (h && homes.indexOf(h) < 0) homes.push(h); }
+        try { addHome(process.env.USERPROFILE); } catch (e1) {}
+        try { addHome(os.homedir()); } catch (e2) {}
+        try { addHome(process.env.OneDrive); } catch (e3) {}
+        try { addHome(process.env.OneDriveConsumer); } catch (e4) {}
+        var folders = [];
+        for (var h = 0; h < homes.length; h++) {
+            for (var y = 2026; y >= 2023; y--) {
+                folders.push(path.join(homes[h], "Documents", "Adobe", "After Effects " + y, "User Presets"));
+            }
+            folders.push(path.join(homes[h], "Documents", "Adobe", "After Effects", "User Presets"));
+        }
+        return folders;
+    }
+
     function loadPresets(folderOverride, quiet) {
-        var req = window.require || (window.cep_node && window.cep_node.require);
-        if (!req) {
-            $id("preset-list").innerHTML = '<div class="empty-note">Node not available — set folder path in host</div>';
+        var node = getNode();
+        if (!node) {
+            $id("preset-list").innerHTML = '<div class="empty-note">Node not available - set the folder path from the host</div>';
             return;
         }
-        var fs = req("fs"), path = req("path"), os = req("os");
+        var fs = node.fs, path = node.path;
         var folder = (folderOverride || "").trim() || "";
         if (!folder) {
-            var base = path.join(os.homedir(), "Documents", "Adobe");
-            var candidates = [
-                path.join(base, "After Effects 2026", "User Presets"),
-                path.join(base, "After Effects 2025", "User Presets"),
-                path.join(base, "After Effects 2024", "User Presets"),
-                path.join(base, "After Effects 2023", "User Presets")
-            ];
+            var candidates = presetCandidateFolders(path, node.os);
             for (var i = 0; i < candidates.length; i++) {
-                if (fs.existsSync(candidates[i])) { folder = candidates[i]; break; }
+                try { if (fs.existsSync(candidates[i])) { folder = candidates[i]; break; } } catch (e) {}
             }
         }
         if (!folder || !fs.existsSync(folder)) {
             presets = [];
             renderPresets();
-            if (!quiet) toast("No preset folder found", "info", "Click the gear icon and set your User Presets folder.");
+            if (!quiet) toast("No preset folder found", "info", "Use the folder button to choose your AE User Presets folder.");
             return;
         }
         try { localStorage.setItem("aelt_preset_folder", folder); } catch (e) {}
         var found = [];
-        function walk(dir, cat) {
-            var entries;
-            try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) { return; }
+        function walk(dir, cat, depth) {
+            if (depth > 6) return;
+            var entries = readDirEntries(fs, path, dir);
             for (var i = 0; i < entries.length; i++) {
                 var full = path.join(dir, entries[i].name);
-                if (entries[i].isDirectory()) {
-                    walk(full, entries[i].name || cat);
-                } else if (entries[i].isFile() && /\.ffx$/i.test(entries[i].name)) {
+                if (entries[i].isDir) {
+                    walk(full, entries[i].name || cat, depth + 1);
+                } else if (entries[i].isFile && /\.ffx$/i.test(entries[i].name)) {
                     found.push({
                         id: full,
                         name: path.basename(entries[i].name, ".ffx"),
@@ -367,7 +671,7 @@
                 }
             }
         }
-        walk(folder, "User");
+        walk(folder, "User", 0);
         found.sort(function (a, b) { return a.name.localeCompare(b.name); });
         presets = found;
         renderPresets();
@@ -382,10 +686,22 @@
     $id("btn-choose-presets").addEventListener("click", function () {
         var cur = "";
         try { cur = localStorage.getItem("aelt_preset_folder") || ""; } catch (e) {}
-        var p = window.prompt("Paste path to your AE User Presets folder:", cur || "C:\\Users\\<you>\\Documents\\Adobe\\After Effects 2024\\User Presets");
-        if (!p) return;
-        p = p.trim().replace(/^"(.*)"$/, "$1");
-        loadPresets(p);
+        var chosen = "";
+        // CEP 9 folder picker; the manual path prompt stays as the fallback.
+        try {
+            if (window.cep && window.cep.fs && typeof window.cep.fs.showOpenDialogEx === "function") {
+                var res = window.cep.fs.showOpenDialogEx(false, true, "Choose the AE User Presets folder", cur || "", ["ffx"]);
+                if (res && res.err === 0 && res.data && res.data.length) chosen = String(res.data[0]);
+                else if (res && res.err === 0) return; // cancelled
+            }
+        } catch (ePicker) {}
+        if (!chosen) {
+            chosen = window.prompt("Paste the path to your AE User Presets folder:",
+                cur || "C:\\Users\\<you>\\Documents\\Adobe\\After Effects 2024\\User Presets");
+            if (!chosen) return;
+            chosen = chosen.trim().replace(/^"(.*)"$/, "$1");
+        }
+        loadPresets(chosen);
     });
     var presetSearchTimer = null;
     $id("preset-search").addEventListener("input", function () {
@@ -404,33 +720,237 @@
     })();
 
     // ---------------- captions ----------------
-    $id("btn-apply-captions").addEventListener("click", function () {
-        var raw = $id("caption-input").value.trim();
-        if (!raw) { toast("No captions", "error", "Enter caption lines first (format: seconds | text)."); return; }
-        var lines = [];
+    var CAPTION_PRESETS_KEY = "aelt_caption_presets";
+    var CAPTION_LAST_KEY = "aelt_caption_preset_last";
+    var CAPTION_BUILTINS = [
+        { id: "clean", name: "Clean White", style: { font: "Arial-BoldMT", size: 60, fill: "#FFFFFF", strokeOn: false, strokeWidth: 0, strokeColor: "#000000", shadow: true, box: false, yPercent: 85, maxChars: 42, maxLines: 2 } },
+        { id: "outline", name: "Bold Outline", style: { font: "Impact", size: 64, fill: "#FFFFFF", strokeOn: true, strokeWidth: 3, strokeColor: "#000000", shadow: false, box: false, yPercent: 85, maxChars: 38, maxLines: 2 } },
+        { id: "boxed", name: "Boxed", style: { font: "Arial-BoldMT", size: 52, fill: "#FFFFFF", strokeOn: false, strokeWidth: 0, strokeColor: "#000000", shadow: false, box: true, boxColor: "#000000", boxOpacity: 60, yPercent: 82, maxChars: 40, maxLines: 2 } }
+    ];
+    var plannedTimings = [];
+
+    // SS, SS.mmm, M:SS and H:MM:SS on the left of the pipe.
+    function parseCaptionTime(value) {
+        var s = String(value == null ? "" : value).trim().replace(",", ".");
+        if (!s) return null;
+        if (/^\d+(\.\d+)?$/.test(s)) return parseFloat(s);
+        var parts = s.split(":");
+        if (parts.length === 2 && /^\d+$/.test(parts[0]) && /^\d+(\.\d+)?$/.test(parts[1])) {
+            return parseInt(parts[0], 10) * 60 + parseFloat(parts[1]);
+        }
+        if (parts.length === 3 && /^\d+$/.test(parts[0]) && /^\d+$/.test(parts[1]) && /^\d+(\.\d+)?$/.test(parts[2])) {
+            return parseInt(parts[0], 10) * 3600 + parseInt(parts[1], 10) * 60 + parseFloat(parts[2]);
+        }
+        return null;
+    }
+
+    // Rows keep their explicit times. A pipe-less line takes the next free slot,
+    // so generated times never overlap (the old lines.length * 2 did).
+    function readCaptionRows() {
+        var raw = $id("caption-input").value;
         var rows = raw.split(/\r?\n/);
+        var dur = num("caption-duration", 3);
+        var out = [], nextFree = 0;
         for (var i = 0; i < rows.length; i++) {
             var row = rows[i].trim();
             if (!row) continue;
-            var m = row.split("|");
-            if (m.length < 2) { lines.push([String(lines.length * 2), row]); continue; }
-            lines.push([m[0].trim(), m.slice(1).join("|").trim()]);
+            var start = null, text = row;
+            var bar = row.indexOf("|");
+            if (bar >= 0) {
+                var time = parseCaptionTime(row.substring(0, bar));
+                if (time !== null) {
+                    start = time;
+                    text = row.substring(bar + 1).trim();
+                }
+            }
+            if (!text) continue;
+            if (start === null) start = nextFree;
+            out.push({ start: start, text: text });
+            nextFree = Math.max(nextFree, start + dur);
         }
-        if (lines.length === 0) { toast("No captions", "error", "No valid caption lines found."); return; }
+        return out;
+    }
+
+    function userCaptionPresets() {
+        try {
+            var v = JSON.parse(localStorage.getItem(CAPTION_PRESETS_KEY));
+            return v instanceof Array ? v : [];
+        } catch (e) { return []; }
+    }
+
+    function saveUserCaptionPresets(list) {
+        try { localStorage.setItem(CAPTION_PRESETS_KEY, JSON.stringify(list)); } catch (e) {}
+    }
+
+    function allCaptionPresets() { return CAPTION_BUILTINS.concat(userCaptionPresets()); }
+
+    function findCaptionPreset(id) {
+        var list = allCaptionPresets();
+        for (var i = 0; i < list.length; i++) if (list[i].id === id) return list[i];
+        return null;
+    }
+
+    function captionStyleFromForm() {
+        var strokeWidth = num("caption-stroke-width", 0);
+        return {
+            font: $id("caption-font").value || "Arial-BoldMT",
+            size: num("caption-fontsize", 60),
+            fill: $id("caption-fill").value || "#FFFFFF",
+            strokeOn: strokeWidth > 0,
+            strokeWidth: strokeWidth,
+            strokeColor: $id("caption-stroke-color").value || "#000000",
+            shadow: $id("caption-shadow").checked,
+            box: $id("caption-box").checked,
+            boxColor: "#000000",
+            boxOpacity: 60,
+            yPercent: num("caption-ypercent", 85),
+            maxChars: Math.max(8, Math.round(num("caption-maxchars", 42))),
+            maxLines: Math.max(1, Math.round(num("caption-maxlines", 2)))
+        };
+    }
+
+    function applyCaptionStyleToForm(style) {
+        var st = style || {};
+        $id("caption-font").value = st.font || "Arial-BoldMT";
+        if (st.size) $id("caption-fontsize").value = st.size;
+        $id("caption-fill").value = st.fill || "#FFFFFF";
+        $id("caption-stroke-width").value = st.strokeOn ? (st.strokeWidth || 2) : 0;
+        $id("caption-stroke-color").value = st.strokeColor || "#000000";
+        $id("caption-shadow").checked = !!st.shadow;
+        $id("caption-box").checked = !!st.box;
+        $id("caption-ypercent").value = st.yPercent || 85;
+        if (st.maxChars) $id("caption-maxchars").value = st.maxChars;
+        if (st.maxLines) $id("caption-maxlines").value = st.maxLines;
+    }
+
+    function fillCaptionPresets() {
+        var sel = $id("sel-caption-preset");
+        var list = allCaptionPresets();
+        var html = "";
+        for (var i = 0; i < list.length; i++) {
+            html += '<option value="' + escapeHtml(list[i].id) + '">' + escapeHtml(list[i].name) + "</option>";
+        }
+        sel.innerHTML = html;
+        var last = "";
+        try { last = localStorage.getItem(CAPTION_LAST_KEY) || ""; } catch (e) {}
+        var preset = findCaptionPreset(last) || list[0];
+        if (preset) {
+            sel.value = preset.id;
+            applyCaptionStyleToForm(preset.style);
+        }
+    }
+
+    $id("sel-caption-preset").addEventListener("change", function () {
+        var preset = findCaptionPreset(this.value);
+        if (!preset) return;
+        applyCaptionStyleToForm(preset.style);
+        try { localStorage.setItem(CAPTION_LAST_KEY, preset.id); } catch (e) {}
+        // Applying a preset updates existing "Caption N -" layers in place.
+        callHost("applyCaptionStyle(" + jsString(JSON.stringify(captionStyleFromForm())) + ")", function (r) {
+            if (isErr(r)) toast("Caption preset", "info", "Preset loaded. " + r);
+            else toast("Caption preset", "success", r);
+        });
+    });
+
+    $id("btn-save-caption-preset").addEventListener("click", function () {
+        var name = $id("caption-preset-name").value.trim();
+        if (!name) { toast("Preset name needed", "error", "Type a name before saving."); return; }
+        var id = "user-" + name.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+        var list = userCaptionPresets();
+        var style = captionStyleFromForm();
+        var replaced = false;
+        for (var i = 0; i < list.length; i++) {
+            if (list[i].id === id) { list[i] = { id: id, name: name, style: style }; replaced = true; }
+        }
+        if (!replaced) list.push({ id: id, name: name, style: style });
+        saveUserCaptionPresets(list);
+        fillCaptionPresets();
+        $id("sel-caption-preset").value = id;
+        try { localStorage.setItem(CAPTION_LAST_KEY, id); } catch (e) {}
+        toast("Preset saved", "success", name);
+    });
+
+    $id("btn-delete-caption-preset").addEventListener("click", function () {
+        var id = $id("sel-caption-preset").value;
+        var list = userCaptionPresets();
+        var kept = [], removed = false;
+        for (var i = 0; i < list.length; i++) {
+            if (list[i].id === id) removed = true; else kept.push(list[i]);
+        }
+        if (!removed) { toast("Built-in preset", "info", "Built-in presets cannot be deleted."); return; }
+        saveUserCaptionPresets(kept);
+        fillCaptionPresets();
+        toast("Preset deleted", "success");
+    });
+
+    $id("btn-apply-caption-style").addEventListener("click", function () {
+        callHost("applyCaptionStyle(" + jsString(JSON.stringify(captionStyleFromForm())) + ")", function (r) {
+            if (isErr(r)) toast("Caption style failed", "error", r); else toast("Caption style", "success", r);
+        });
+    });
+
+    $id("btn-apply-captions").addEventListener("click", function () {
+        var rows = readCaptionRows();
+        if (rows.length === 0) { toast("No captions", "error", "Enter caption lines first."); return; }
         var dur = num("caption-duration", 3);
         var fs = num("caption-fontsize", 60);
-        var json = JSON.stringify(lines).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-        callHost('applyCaptions("' + json + '", ' + dur + ", " + fs + ")", function (r) {
+        var lines = [];
+        for (var i = 0; i < rows.length; i++) lines.push([rows[i].start, rows[i].text]);
+        callHost("applyCaptions(" + jsString(JSON.stringify(lines)) + ", " + dur + ", " + fs + ", " +
+            jsString(JSON.stringify(captionStyleFromForm())) + ")", function (r) {
             if (isErr(r)) toast("Apply captions failed", "error", r); else toast("Captions", "success", r);
             refreshStats();
         });
     });
+
+    function requestCaptionTimings(apply) {
+        var rows = readCaptionRows();
+        if (rows.length === 0) { toast("No captions", "error", "Paste one caption per line first."); return; }
+        var lines = [];
+        for (var i = 0; i < rows.length; i++) lines.push(rows[i].text);
+        var audioIdx = parseInt($id("sel-audio-layer").value, 10) || 0;
+        var gap = num("caption-min-gap", 0.3);
+        var block = num("caption-min-block", 0.8);
+        var dur = num("caption-duration", 3);
+        var box = $id("caption-timing-preview");
+        callHost("planCaptionTimings(" + jsString(JSON.stringify(lines)) + ", " + gap + ", " + block + ", " + dur + ", " + audioIdx + ")", function (r) {
+            if (isErr(r)) {
+                var msg = String(r).replace(/^error[:\s]+/i, "");
+                box.className = "status-box error";
+                box.textContent = msg;
+                toast("Timing failed", "error", msg);
+                return;
+            }
+            var data;
+            try { data = JSON.parse(r); } catch (e) { box.className = "status-box error"; box.textContent = String(r); return; }
+            plannedTimings = data.timings || [];
+            var preview = [];
+            for (var p = 0; p < plannedTimings.length && p < 4; p++) {
+                preview.push(Number(plannedTimings[p][0]).toFixed(2) + "s " + String(plannedTimings[p][1]).substring(0, 28));
+            }
+            box.className = "status-box success";
+            box.textContent = "Preview: " + plannedTimings.length + " caption(s) from " + data.blocks + " block(s). " +
+                preview.join(" / ") + (data.detail ? " - " + data.detail : "");
+            if (apply && plannedTimings.length > 0) {
+                callHost("applyCaptions(" + jsString(JSON.stringify(plannedTimings)) + ", " + dur + ", " +
+                    $id("caption-fontsize").value + ", " + jsString(JSON.stringify(captionStyleFromForm())) + ")", function (r2) {
+                    if (isErr(r2)) toast("Auto-time failed", "error", r2); else toast("Captions timed", "success", r2);
+                    refreshStats();
+                });
+            }
+        });
+    }
+    $id("btn-preview-timings").addEventListener("click", function () { requestCaptionTimings(false); });
+    $id("btn-auto-timing").addEventListener("click", function () { requestCaptionTimings(true); });
+
     $id("btn-remove-captions").addEventListener("click", function () {
         callHost("removeCaptions()", function (r) {
             if (isErr(r)) toast("Remove captions failed", "error", r); else toast("Captions removed", "success", r);
             refreshStats();
         });
     });
+
+    fillCaptionPresets();
 
     // ---------------- twixtor ----------------
     $id("btn-apply-twixtor").addEventListener("click", function () {
@@ -451,6 +971,15 @@
     $id("btn-fit-beats").addEventListener("click", function () {
         callHost("alignClipsToBeats(true)", function (r) {
             if (isErr(r)) toast("Fit between beats failed", "error", r); else toast("Stretched", "success", r);
+        });
+    });
+    $id("btn-split-markers").addEventListener("click", function () {
+        var mode = $id("sel-split-mode").value;
+        var interval = num("split-interval", 2);
+        var toolOnly = $id("chk-split-tool-only").checked;
+        callHost("splitLayersAtMarkers(" + jsString(mode) + ", " + interval + ", " + toolOnly + ")", function (r) {
+            if (isErr(r)) toast("Split failed", "error", r); else toast("Layers split", "success", r);
+            refreshStats();
         });
     });
     $id("btn-time-remap-graph").addEventListener("click", function () {
@@ -730,7 +1259,9 @@
     }
 
     function refreshAudioLayers() {
-        callHost("listAudioLayers()", function (r) {
+        if (!hostState.inHost) return;
+        var chosenAudio = parseInt($id("sel-audio-layer").value, 10) || 0;
+        callHost("listAudioLayers(" + chosenAudio + ")", function (r) {
             if (isErr(r)) { setAmpStatus(String(r), "error"); return; }
             try {
                 var s = JSON.parse(r);
@@ -750,7 +1281,8 @@
                     if (sel.options[j].value === prev) { sel.value = prev; break; }
                 }
                 if (s.amp && s.amp.ok) {
-                    setAmpStatus("Audio Amplitude detected — ready to analyze (" + s.amp.layerName + ", " + s.amp.numKeys + " keys)", "success");
+                    setAmpStatus("Audio Amplitude detected - ready to analyze (" + s.amp.layerName + ", " + s.amp.numKeys + " keys)" +
+                        (s.amp.candidates > 1 && s.amp.detail ? ". " + s.amp.detail : ""), "success");
                 } else if (s.amp && s.amp.stage === "zero-keys") {
                     setAmpStatus("No usable amplitude keyframes found", "warn");
                 } else {
@@ -769,14 +1301,14 @@
     $id("btn-gen-amp").addEventListener("click", function () {
         var audioIdx = parseInt($id("sel-audio-layer").value, 10) || 0;
         if (!audioIdx) { toast("Select an audio layer", "error", "Pick an audio layer from the dropdown first."); return; }
-        callHost("generateAudioAmplitudeLayer(false)", function (r) {
+        callHost("generateAudioAmplitudeLayer(false, " + audioIdx + ")", function (r) {
             if (isErr(r)) { toast("Generate Audio Amplitude failed", "error", r); return; }
             try {
                 var s = JSON.parse(r);
                 if (s.confirm && s.reuse) {
                     var ok = window.confirm(s.message + "\n\nReuse it, or regenerate a new one?");
                     if (ok) { toast("Amplitude reused", "info", s.message); refreshAudioLayers(); return; }
-                    callHost("generateAudioAmplitudeLayer(true)", function (r2) {
+                    callHost("generateAudioAmplitudeLayer(true, " + audioIdx + ")", function (r2) {
                         if (isErr(r2)) toast("Generate Audio Amplitude failed", "error", r2);
                         else toast("Audio Amplitude", "success", r2);
                         refreshAudioLayers();
@@ -806,6 +1338,10 @@
     }
     updateNamingInputs();
 
+    $id("beat-prominence").addEventListener("input", function () {
+        $id("beat-prominence-val").textContent = this.value;
+    });
+
     $id("btn-generate-beats").addEventListener("click", function () {
         var audioIdx = parseInt($id("sel-audio-layer").value, 10) || 0;
         if (!audioIdx) { toast("Select an audio layer", "error", "Pick an audio layer from the dropdown first."); return; }
@@ -818,10 +1354,27 @@
         var coloring = "single", colorValue = $id("sel-marker-color").value;
         var cradios = document.querySelectorAll('input[name="coloring"]');
         for (var c = 0; c < cradios.length; c++) if (cradios[c].checked) coloring = cradios[c].value;
-        var opts = JSON.stringify({ audioIndex: audioIdx, mode: mode, naming: naming, nameValue: nameValue, coloring: coloring, colorValue: colorValue });
+        var prominence = parseInt($id("beat-prominence").value, 10) || 5;
+        var everyN = parseInt($id("beat-every").value, 10) || 1;
+        var target = $id("sel-marker-target").value;
+        var opts = JSON.stringify({
+            audioIndex: audioIdx, mode: mode, naming: naming, nameValue: nameValue,
+            coloring: coloring, colorValue: colorValue, prominence: prominence, everyN: everyN, target: target
+        });
         callHost("generateBeatMarkers(" + JSON.stringify(opts) + ")", function (r) {
-            if (isErr(r)) toast("Generate Beat Markers failed", "error", r);
-            else toast("Beat Markers", /^no new markers/i.test(r) ? "info" : "success", r);
+            var data = null;
+            try { data = JSON.parse(r); } catch (e) {}
+            if (isErr(r)) {
+                toast("Generate Beat Markers failed", "error", r);
+            } else if (data && data.ok) {
+                var bpm = $id("beat-bpm");
+                bpm.className = "status-box success";
+                bpm.textContent = "BPM: " + (data.bpm > 0 ? data.bpm : "--") + " (" + data.beats + " beat(s) detected, " +
+                    data.placed + " marker(s) on " + (data.target === "layer" ? "the audio layer" : "the comp") + ")";
+                toast("Beat Markers", data.placed > 0 ? "success" : "info", data.message);
+            } else {
+                toast("Beat Markers", "success", r);
+            }
             refreshAudioLayers();
         });
     });
@@ -859,6 +1412,45 @@
             } catch (e) {
                 toast("Amp Layers", "info", String(r));
             }
+        });
+    });
+
+    // ---------------- version + diagnostics ----------------
+    $id("app-version").textContent = "v" + PANEL_VERSION;
+
+    $id("btn-run-selftest").addEventListener("click", function () {
+        var out = $id("selftest-output");
+        callHost("selfTest()", function (r) {
+            if (isErr(r)) {
+                out.classList.remove("hidden");
+                out.textContent = String(r);
+                return;
+            }
+            var report;
+            try { report = JSON.parse(r); } catch (e) {
+                out.classList.remove("hidden");
+                out.textContent = String(r);
+                return;
+            }
+            var lines = [];
+            var host = report.host || {};
+            var project = report.project || {};
+            var compInfo = report.comp || {};
+            lines.push("After Effects " + (host.version || "?") + " (" + (host.language || "?") + ")");
+            lines.push("Project: " + (project.open ? project.name + " (" + project.items + " items)" : "none"));
+            lines.push("Comp: " + (compInfo.active ? compInfo.name + " (" + compInfo.layers + " layers @ " + compInfo.frameRate + " fps)" : "none active"));
+            var funcs = host.functions || [];
+            var missing = host.missing || [];
+            lines.push("Host functions: " + (funcs.length - missing.length) + "/" + funcs.length + " present" +
+                (missing.length ? " - MISSING: " + missing.join(", ") : ""));
+            lines.push("");
+            for (var i = 0; i < funcs.length; i++) {
+                lines.push((funcs[i].present ? "ok   " : "MISS ") + funcs[i].name);
+            }
+            out.classList.remove("hidden");
+            out.textContent = lines.join("\n");
+            toast("Self-test", missing.length ? "error" : "success",
+                missing.length ? "Missing: " + missing.join(", ") : "All host functions present.");
         });
     });
 

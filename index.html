@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
-<title>AE Layer Tools</title>
+<title>Tony's Tools</title>
 <link rel="stylesheet" href="css/styles.css"/>
 </head>
 <body>
@@ -32,6 +32,10 @@
     </div>
   </div>
 
+  <div class="host-banner hidden" id="host-banner">
+    <span>Not running inside After Effects - panel preview only. Host tools are unavailable.</span>
+  </div>
+
   <!-- ============ TABS ============ -->
   <div class="main-tabs" id="main-tabs">
     <button class="main-tab active" data-tab="layers" title="Layers">
@@ -39,7 +43,7 @@
       <span class="tab-label">LAYERS</span>
     </button>
     <button class="main-tab" data-tab="captions" title="Captions">
-      <span class="tab-icon"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="12" x="3" y="11" rx="2" ry="2"/><path d="M7 41h10"/><path d="M7 41a5 5 0 0 0-.004-10"/></svg></span>
+      <span class="tab-icon"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="12" x="3" y="8" rx="2" ry="2"/><path d="M7 12h6"/><path d="M7 17h10"/></svg></span>
       <span class="tab-label">CAPTIONS</span>
     </button>
     <button class="main-tab" data-tab="templates" title="Twixtor Studios">
@@ -127,6 +131,34 @@
         </section>
       </div>
 
+      <section class="card">
+        <div class="card-head">
+          <div class="card-title-row">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21 8-9-5-9 5 9 5 9-5Z"/><path d="m3 8v8l9 5 9-5V8"/></svg>
+            <span>Layer Tools</span>
+          </div>
+        </div>
+        <div class="card-body col">
+          <button id="btn-unprecompose" class="ghost-btn">Unprecompose Selected</button>
+          <button id="btn-precompose-each" class="ghost-btn">Pre-Compose Each Layer</button>
+          <button id="btn-merge-layers" class="ghost-btn">Merge Selected Layers</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <div class="card-title-row">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7V5h16v2"/><path d="M9 20h6"/><path d="M12 4v16"/><path d="M6 11h12"/></svg>
+            <span>Text Utilities</span>
+          </div>
+        </div>
+        <div class="card-body col">
+          <button id="btn-center-text" class="ghost-btn">Center Text Layers</button>
+          <button id="btn-fit-text" class="ghost-btn">Fit Text To Title-Safe</button>
+          <button id="btn-copy-text-style" class="ghost-btn">Copy Style From Top Text Layer</button>
+        </div>
+      </section>
+
       <!-- User Presets -->
       <section class="card card-cyan presets-card">
         <div class="card-head">
@@ -136,7 +168,7 @@
           </div>
           <div class="head-actions">
             <button id="btn-refresh-presets" class="icon-btn" title="Refresh presets"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 15-6.7L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-15 6.7L3 16"/><path d="M3 21v-5h5"/></svg></button>
-            <button id="btn-choose-presets" class="icon-btn" title="Choose presets folder"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg></button>
+            <button id="btn-choose-presets" class="icon-btn" title="Choose presets folder"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg></button>
           </div>
         </div>
         <div class="card-body col">
@@ -199,13 +231,13 @@
       <section class="card">
         <div class="card-head">
           <div class="card-title-row">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="12" x="3" y="11" rx="2" ry="2"/><path d="M7 41h10"/></svg>
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="12" x="3" y="8" rx="2" ry="2"/><path d="M7 12h6"/><path d="M7 17h10"/></svg>
             <span>Caption Setup</span>
           </div>
         </div>
         <div class="card-body col">
-          <label class="field-label">CAPTION TEXT (one line per caption, format: seconds | text)</label>
-          <textarea id="caption-input" class="textarea" rows="6" placeholder="0.0 | Hello and welcome&#10;2.5 | This is a caption line&#10;5.0 | Generated inside After Effects"></textarea>
+          <label class="field-label">CAPTION TEXT (one per line: SS, SS.mmm, M:SS or H:MM:SS | text)</label>
+          <textarea id="caption-input" class="textarea" rows="5" placeholder="0.0 | Hello and welcome&#10;1:02.4 | This is a caption line&#10;No timestamp means next free slot"></textarea>
           <div class="row-2">
             <div>
               <label class="field-label">DURATION (s)</label>
@@ -216,6 +248,78 @@
               <input id="caption-fontsize" class="input" type="number" step="1" min="8" value="60"/>
             </div>
           </div>
+          <label class="field-label">WRAPPING</label>
+          <div class="row-2">
+            <div>
+              <label class="field-label">MAX CHARS / LINE</label>
+              <input id="caption-maxchars" class="input" type="number" step="1" min="8" max="200" value="42"/>
+            </div>
+            <div>
+              <label class="field-label">MAX LINES</label>
+              <input id="caption-maxlines" class="input" type="number" step="1" min="1" max="6" value="2"/>
+            </div>
+          </div>
+          <div class="divider"></div>
+          <label class="field-label">STYLE PRESET</label>
+          <div class="row-2">
+            <div class="select-wrap grow"><select id="sel-caption-preset" class="select"></select></div>
+            <button id="btn-apply-caption-style" class="ghost-btn">Apply To Existing</button>
+          </div>
+          <div class="row-2">
+            <div>
+              <label class="field-label">FONT</label>
+              <input id="caption-font" class="input" type="text" value="Arial-BoldMT"/>
+            </div>
+            <div>
+              <label class="field-label">FILL</label>
+              <input id="caption-fill" class="input" type="color" value="#FFFFFF"/>
+            </div>
+          </div>
+          <div class="row-2">
+            <div>
+              <label class="field-label">STROKE WIDTH</label>
+              <input id="caption-stroke-width" class="input" type="number" step="0.5" min="0" max="40" value="0"/>
+            </div>
+            <div>
+              <label class="field-label">STROKE COLOR</label>
+              <input id="caption-stroke-color" class="input" type="color" value="#000000"/>
+            </div>
+          </div>
+          <div class="row-2">
+            <div>
+              <label class="field-label">VERTICAL POSITION (% height)</label>
+              <input id="caption-ypercent" class="input" type="number" step="1" min="5" max="95" value="85"/>
+            </div>
+            <div>
+              <label class="field-label">EXTRAS</label>
+              <div class="check-stack">
+                <label class="check-row"><input type="checkbox" id="caption-shadow"/> <span>Drop shadow</span></label>
+                <label class="check-row"><input type="checkbox" id="caption-box"/> <span>Box background</span></label>
+              </div>
+            </div>
+          </div>
+          <div class="row-2">
+            <input id="caption-preset-name" class="input" type="text" placeholder="Preset name"/>
+            <div class="row-2">
+              <button id="btn-save-caption-preset" class="mini-btn">Save preset</button>
+              <button id="btn-delete-caption-preset" class="mini-btn">Delete</button>
+            </div>
+          </div>
+          <div class="divider"></div>
+          <label class="field-label">SILENCE AUTO-TIMING (uses the Beats amplitude layer)</label>
+          <div class="row-2">
+            <div>
+              <label class="field-label">MIN SILENCE GAP (s)</label>
+              <input id="caption-min-gap" class="input" type="number" step="0.05" min="0.05" max="5" value="0.30"/>
+            </div>
+            <div>
+              <label class="field-label">MIN BLOCK LENGTH (s)</label>
+              <input id="caption-min-block" class="input" type="number" step="0.1" min="0.1" max="10" value="0.8"/>
+            </div>
+          </div>
+          <button id="btn-preview-timings" class="ghost-btn">Preview Timings</button>
+          <button id="btn-auto-timing" class="ghost-btn accent">Auto-Time Captions</button>
+          <div id="caption-timing-preview" class="status-box info">Paste plain caption lines, then preview timings from the amplitude layer.</div>
           <button id="btn-apply-captions" class="primary-btn mint">
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.287 1.288L3 12l5.8 1.9a2 2 0 0 1 1.288 1.287L12 21l1.9-5.8a2 2 0 0 1 1.287-1.288L21 12l-5.8-1.9a2 2 0 0 1-1.288-1.287Z"/></svg>
             Apply Captions
@@ -274,6 +378,25 @@
           <button id="btn-fit-beats" class="ghost-btn">
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg>
             Fit Between Beats
+          </button>
+          <div class="divider"></div>
+          <label class="field-label">SPLIT SELECTED LAYERS</label>
+          <div class="row-2">
+            <div class="select-wrap grow">
+              <select id="sel-split-mode" class="select">
+                <option value="markers">At comp markers</option>
+                <option value="interval">At fixed interval</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label">INTERVAL (s)</label>
+              <input id="split-interval" class="input" type="number" step="0.1" min="0.1" value="2"/>
+            </div>
+          </div>
+          <label class="check-row"><input type="checkbox" id="chk-split-tool-only" checked/> <span>Only tool-generated beat markers</span></label>
+          <button id="btn-split-markers" class="ghost-btn">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><line x1="20" y1="4" x2="8.12" y2="15.88"/><line x1="14.47" y1="14.48" x2="20" y2="20"/></svg>
+            Split At Markers / Interval
           </button>
           <button id="btn-time-remap-graph" class="ghost-btn">
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v16a2 2 0 0 0 2 2h16"/><path d="m7 16 4-8 4 4 5-9"/></svg>
@@ -354,6 +477,24 @@
               <option value="all">All Beats</option>
             </select>
           </div>
+          <label class="field-label">PROMINENCE <span id="beat-prominence-val" class="mono-dim">5</span></label>
+          <input id="beat-prominence" class="range-input" type="range" min="1" max="10" step="1" value="5"/>
+          <div class="row-2">
+            <div>
+              <label class="field-label">EVERY NTH BEAT</label>
+              <input id="beat-every" class="input" type="number" step="1" min="1" max="16" value="1"/>
+            </div>
+            <div>
+              <label class="field-label">PUT MARKERS ON</label>
+              <div class="select-wrap">
+                <select id="sel-marker-target" class="select">
+                  <option value="comp" selected>Comp markers</option>
+                  <option value="layer">Audio layer markers</option>
+                </select>
+              </div>
+            </div>
+          </div>
+          <div id="beat-bpm" class="status-box info">BPM: -- (generate markers to read the tempo)</div>
         </div>
       </section>
 
@@ -447,9 +588,9 @@
 
   <!-- ============ STATUS BAR ============ -->
   <div class="statusbar">
-    <span class="status-dot-wrap"><span class="status-dot"></span><span id="status-text" class="status-text">SYSTEM // ONLINE</span></span>
+    <span class="status-dot-wrap"><span class="status-dot"></span><span id="status-text" class="status-text">Connecting...</span></span>
     <span class="status-line"></span>
-    <span class="status-version">v1.0.LIFE</span>
+    <span class="status-version" id="app-version" data-version="1.1.0">v1.1.0</span>
   </div>
 
   <!-- ============ TOASTS ============ -->
@@ -487,6 +628,11 @@
         <label class="field-label">DARKNESS</label>
         <input id="darkness-range" class="range-input" type="range" min="0" max="3" step="1" value="0"/>
         <div class="dark-labels"><span>Very dark</span><span>Charcoal</span><span>Light charcoal</span><span>Bright charcoal</span></div>
+        <div class="divider"></div>
+        <label class="field-label">DIAGNOSTICS</label>
+        <div id="host-info" class="hint">Host not checked yet.</div>
+        <button id="btn-run-selftest" class="ghost-btn">Run Self-Test</button>
+        <pre id="selftest-output" class="selftest hidden"></pre>
       </div>
     </div>
   </div>
@@ -499,8 +645,8 @@
         <button class="icon-btn" id="btn-close-cache">✕</button>
       </div>
       <div class="dialog-body">
-        <p class="hint">Scans AE disk cache folders for the detected versions and frees removable cache items. Scanning can lag depending on your PC and cache size.</p>
-        <label class="check-row"><input type="checkbox" id="chk-cache-all" checked/> <span>Clear disk cache for all detected AE versions.</span></label>
+        <p class="hint">Clears Adobe's shared Media Cache folders. Only those two folders are touched, and files that are locked are skipped.</p>
+        <div id="cache-list" class="status-box info">Scanning Media Cache folders...</div>
         <button id="btn-do-clear-cache" class="primary-btn red">Clear Cache</button>
       </div>
     </div>
