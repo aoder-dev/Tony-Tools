@@ -4,6 +4,9 @@ name: Release
 # certificate is available as repository secrets. Without the secrets the job
 # still succeeds with the unsigned zip and prints a warning; it never invents
 # or fabricates a certificate.
+#
+# Note: the `secrets` context is not available in step-level `if` expressions,
+# so availability is detected once by a step and reused through its outputs.
 on:
   release:
     types: [created]
@@ -24,12 +27,27 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Detect signing secrets
+        id: cert
+        shell: pwsh
+        env:
+          CERT_P12_BASE64: ${{ secrets.CERT_P12_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.CERT_PASSWORD }}
+        run: |
+          $have = (-not [string]::IsNullOrWhiteSpace($env:CERT_P12_BASE64)) -and
+                  (-not [string]::IsNullOrWhiteSpace($env:CERT_PASSWORD))
+          "have_signing=$($have.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          if (-not $have) {
+            Write-Warning 'CERT_P12_BASE64 / CERT_PASSWORD are not set, so no signed .zxp will be built.'
+            Write-Warning 'Only the unsigned zip is attached. Signing needs the certificate owner''s .p12 and password.'
+          }
+
       - name: Build runtime zip
         shell: pwsh
         run: ./package.ps1 -OutputDirectory dist
 
       - name: Download ZXPSignCmd
-        if: ${{ secrets.CERT_P12_BASE64 != '' }}
+        if: steps.cert.outputs.have_signing == 'true'
         shell: pwsh
         run: |
           $url = 'https://github.com/Adobe-CEP/CEP-Resources/raw/master/ZXPSignCMD/4.1.3/win64/ZXPSignCmd.exe'
@@ -37,7 +55,7 @@ jobs:
           Invoke-WebRequest -Uri $url -OutFile tools/ZXPSignCmd.exe
 
       - name: Sign the .zxp
-        if: ${{ secrets.CERT_P12_BASE64 != '' && secrets.CERT_PASSWORD != '' }}
+        if: steps.cert.outputs.have_signing == 'true'
         shell: pwsh
         env:
           CERT_P12_BASE64: ${{ secrets.CERT_P12_BASE64 }}
@@ -47,13 +65,6 @@ jobs:
           [IO.File]::WriteAllBytes($p12, [Convert]::FromBase64String($env:CERT_P12_BASE64))
           ./package.ps1 -Sign -CertificatePath $p12 -CertificatePassword $env:CERT_PASSWORD `
             -ZXPSignCmdPath (Resolve-Path tools/ZXPSignCmd.exe) -TimestampUrl http://timestamp.digicert.com
-
-      - name: Explain the unsigned .zxp
-        if: ${{ secrets.CERT_P12_BASE64 == '' || secrets.CERT_PASSWORD == '' }}
-        shell: pwsh
-        run: |
-          Write-Warning 'CERT_P12_BASE64 / CERT_PASSWORD are not set, so no signed .zxp was built.'
-          Write-Warning 'Only the unsigned zip is attached. Signing needs the certificate owner''s .p12 and password.'
 
       - name: Attach release assets
         uses: softprops/action-gh-release@v2
