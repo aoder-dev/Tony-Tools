@@ -11,3 +11,12 @@ node_modules/
 
 # Generated release archives
 dist/
+
+# Rust build output
+/target/
+
+# Compiled native addon (built by `cargo xtask native`, attached by CI)
+/native/**/*.node
+/native/**/*.dll
+/native/**/*.so
+/native/**/*.dylib

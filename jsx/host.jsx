@@ -32,6 +32,206 @@ function setLayerLocked(layer, locked) {
     try { layer.locked = !!locked; return true; } catch (e) { return false; }
 }
 
+// ES3-safe JSON parser. ExtendScript has no guaranteed JSON.parse, and eval()
+// would turn caption text into executable script. This accepts the subset that
+// JSON.stringify emits (objects, arrays, strings, numbers, true/false/null).
+function ttJsonParse(text) {
+    var src = String(text == null ? "" : text);
+    var i = 0, n = src.length;
+
+    function fail(message) { throw new Error(message + " at character " + i); }
+    function ws() {
+        while (i < n) {
+            var c = src.charAt(i);
+            if (c === " " || c === "\n" || c === "\r" || c === "\t") i++;
+            else break;
+        }
+    }
+    function literal(word, value) {
+        if (src.substring(i, i + word.length) !== word) fail("Invalid token");
+        i += word.length;
+        return value;
+    }
+    function parseString() {
+        i++;
+        var out = "";
+        while (i < n) {
+            var ch = src.charAt(i++);
+            if (ch === '"') return out;
+            if (ch === "\\") {
+                if (i >= n) fail("Unterminated escape");
+                var e = src.charAt(i++);
+                if (e === '"') out += '"';
+                else if (e === "\\") out += "\\";
+                else if (e === "/") out += "/";
+                else if (e === "b") out += "\b";
+                else if (e === "f") out += "\f";
+                else if (e === "n") out += "\n";
+                else if (e === "r") out += "\r";
+                else if (e === "t") out += "\t";
+                else if (e === "u") {
+                    var hex = src.substring(i, i + 4);
+                    if (!/^[0-9a-fA-F]{4}$/.test(hex)) fail("Invalid unicode escape");
+                    out += String.fromCharCode(parseInt(hex, 16));
+                    i += 4;
+                } else fail("Invalid escape");
+            } else {
+                if (ch < " ") fail("Control character in string");
+                out += ch;
+            }
+        }
+        fail("Unterminated string");
+    }
+    function parseNumber() {
+        var start = i;
+        if (src.charAt(i) === "-") i++;
+        while (i < n && /[0-9]/.test(src.charAt(i))) i++;
+        if (src.charAt(i) === ".") {
+            i++;
+            while (i < n && /[0-9]/.test(src.charAt(i))) i++;
+        }
+        var exp = src.charAt(i);
+        if (exp === "e" || exp === "E") {
+            i++;
+            if (src.charAt(i) === "+" || src.charAt(i) === "-") i++;
+            while (i < n && /[0-9]/.test(src.charAt(i))) i++;
+        }
+        if (i === start) fail("Invalid number");
+        var value = Number(src.substring(start, i));
+        if (isNaN(value)) fail("Invalid number");
+        return value;
+    }
+    function parseValue(depth) {
+        if (depth > 64) fail("JSON is nested too deeply");
+        ws();
+        if (i >= n) fail("Unexpected end of input");
+        var c = src.charAt(i);
+        if (c === "{") return parseObject(depth + 1);
+        if (c === "[") return parseArray(depth + 1);
+        if (c === '"') return parseString();
+        if (c === "t") return literal("true", true);
+        if (c === "f") return literal("false", false);
+        if (c === "n") return literal("null", null);
+        return parseNumber();
+    }
+    function parseArray(depth) {
+        i++;
+        var out = [];
+        ws();
+        if (src.charAt(i) === "]") { i++; return out; }
+        while (true) {
+            out.push(parseValue(depth));
+            ws();
+            var c = src.charAt(i);
+            if (c === ",") { i++; continue; }
+            if (c === "]") { i++; return out; }
+            fail("Expected , or ]");
+        }
+    }
+    function parseObject(depth) {
+        i++;
+        var out = {};
+        ws();
+        if (src.charAt(i) === "}") { i++; return out; }
+        while (true) {
+            ws();
+            if (src.charAt(i) !== '"') fail("Expected an object key");
+            var key = parseString();
+            ws();
+            if (src.charAt(i) !== ":") fail("Expected :");
+            i++;
+            out[key] = parseValue(depth);
+            ws();
+            var c = src.charAt(i);
+            if (c === ",") { i++; continue; }
+            if (c === "}") { i++; return out; }
+            fail("Expected , or }");
+        }
+    }
+
+    var value = parseValue(0);
+    ws();
+    if (i !== n) fail("Unexpected trailing data");
+    return value;
+}
+
+// ES3-safe JSON serializer. ExtendScript has no native JSON object (Adobe's AE
+// team confirms any JSON seen there was injected by another panel), so host
+// responses must never call JSON.stringify. Output is pure ASCII with control
+// characters, U+2028/U+2029 and surrogate pairs escaped; JSON.parse in the
+// panel reconstructs it, and evalScript never sees a raw line separator.
+function ttJsonStringify(value) {
+    function hex4(code) {
+        var hex = Number(code).toString(16);
+        while (hex.length < 4) hex = "0" + hex;
+        return hex;
+    }
+    function quote(text) {
+        var s = String(text), out = '"';
+        for (var i = 0; i < s.length; i++) {
+            var ch = s.charAt(i), code = s.charCodeAt(i);
+            if (ch === '"') out += '\\"';
+            else if (ch === "\\") out += "\\\\";
+            else if (ch === "\b") out += "\\b";
+            else if (ch === "\f") out += "\\f";
+            else if (ch === "\n") out += "\\n";
+            else if (ch === "\r") out += "\\r";
+            else if (ch === "\t") out += "\\t";
+            else if (code < 0x20 || code > 0x7e) out += "\\u" + hex4(code);
+            else out += ch;
+        }
+        return out + '"';
+    }
+    function encode(v, depth) {
+        if (v === null) return "null";
+        var kind = typeof v;
+        if (kind === "string") return quote(v);
+        if (kind === "number") return isFinite(v) ? String(v) : "null";
+        if (kind === "boolean") return v ? "true" : "false";
+        if (kind === "undefined" || kind === "function") return null;
+        if (depth > 64) throw new Error("JSON is nested too deeply");
+        if (Object.prototype.toString.call(v) === "[object Array]") {
+            var items = [];
+            for (var i = 0; i < v.length; i++) {
+                var item = encode(v[i], depth + 1);
+                items.push(item === null ? "null" : item);
+            }
+            return "[" + items.join(",") + "]";
+        }
+        var fields = [];
+        for (var key in v) {
+            if (!Object.prototype.hasOwnProperty.call(v, key)) continue;
+            var encoded = encode(v[key], depth + 1);
+            if (encoded !== null) fields.push(quote(key) + ":" + encoded);
+        }
+        return "{" + fields.join(",") + "}";
+    }
+    var result = encode(value, 0);
+    return result === null ? "null" : result;
+}
+
+// Snapshot/restore the exact lock state of every layer. Restoring by id (not
+// by name) means a split or precompose can never relock an unrelated layer.
+function ttSnapshotLocks(comp) {
+    var snapshot = {};
+    for (var i = 1; i <= comp.numLayers; i++) {
+        try { snapshot[comp.layer(i).id] = !!comp.layer(i).locked; } catch (e) {}
+    }
+    return snapshot;
+}
+
+function ttRestoreLocks(comp, snapshot, lockedNewNames) {
+    for (var i = 1; i <= comp.numLayers; i++) {
+        var layer = null, id = null;
+        try { layer = comp.layer(i); id = layer.id; } catch (e) { continue; }
+        if (snapshot[id] !== undefined) {
+            setLayerLocked(layer, snapshot[id]);
+        } else if (lockedNewNames && lockedNewNames[layer.name]) {
+            setLayerLocked(layer, true);
+        }
+    }
+}
+
 // Markers created by this tool carry a trailing tag so Clear Markers and the
 // marker-driven tools can tell them apart from user-created markers.
 var TT_MARKER_TAG = " [tt]";
@@ -42,13 +242,23 @@ function ttMarkerIsTool(value) {
     if (!value) return false;
     var c = "";
     try { c = String(value.comment || ""); } catch (e) { return false; }
-    return c.indexOf(TT_MARKER_TAG) >= 0;
+    // Strict suffix: a user marker that merely mentions [tt] mid-comment is not ours.
+    return /\[tt\]\s*$/.test(c);
 }
 
 function ttMarkerLabel(value) {
     var c = "";
     try { c = String(value.comment || ""); } catch (e) {}
     return c.replace(/\s*\[tt\]\s*$/, "");
+}
+
+// Markers from builds before the [tt] tag used a plain "Beat" / "Beat N"
+// comment. They are accepted only by the marker tools, never by Clear All.
+function ttMarkerIsLegacyBeat(value) {
+    if (!value) return false;
+    var c = "";
+    try { c = String(value.comment || ""); } catch (e) { return false; }
+    return /^Beat(\s+\d+)?$/i.test(c);
 }
 
 // ========================= STATS =========================
@@ -58,7 +268,7 @@ function getCompStats() {
     if (!proj) return "Error: No active project.";
     var comp = proj.activeItem;
     if (!comp || !(comp instanceof CompItem)) {
-        return JSON.stringify({ compName: "(no comp selected)", totalLayers: 0, adjustmentLayers: 0, nullLayers: 0, precompLayers: 0, textLayers: 0, effectCount: 0, keyframeCount: 0, mostUsedEffect: "--" });
+        return ttJsonStringify({ compName: "(no comp selected)", totalLayers: 0, adjustmentLayers: 0, nullLayers: 0, precompLayers: 0, textLayers: 0, effectCount: 0, keyframeCount: 0, mostUsedEffect: "--" });
     }
     var stats = { compName: comp.name, totalLayers: comp.numLayers, adjustmentLayers: 0, nullLayers: 0, precompLayers: 0, textLayers: 0, effectCount: 0, keyframeCount: 0, mostUsedEffect: "--" };
     var fxMap = {};
@@ -92,7 +302,7 @@ function getCompStats() {
     var topFx = "--", topCount = 0;
     for (var key in fxMap) { if (fxMap[key] > topCount) { topCount = fxMap[key]; topFx = key; } }
     stats.mostUsedEffect = topFx;
-    return JSON.stringify(stats);
+    return ttJsonStringify(stats);
 }
 
 // ========================= LAYER CREATION =========================
@@ -576,11 +786,15 @@ function precomposeEachSelected() {
             try {
                 comp.layers.precompose([layer.index], preName, true);
                 var newLayer = findPrecompLayer(comp, knownIds, preName);
-                if (!newLayer) { skipped++; continue; }
+                if (!newLayer) { setLayerLocked(layer, wasLocked); skipped++; continue; }
                 try { newLayer.name = preName; } catch (eN) {}
                 setLayerLocked(newLayer, wasLocked);
                 created++;
-            } catch (ePre) { skipped++; }
+            } catch (ePre) {
+                // A failed precompose must not leave the source layer unlocked.
+                setLayerLocked(layer, wasLocked);
+                skipped++;
+            }
         }
         if (created < 1) return "Error: No layers could be pre-composed." + (skipped > 0 ? " Skipped " + skipped + "." : "");
         return "Pre-composed " + created + " layer(s) individually." + (skipped > 0 ? " Skipped " + skipped + "." : "");
@@ -606,6 +820,19 @@ function mergeSelectedLayers() {
     var mergedName = (top ? top.name : "Merged") + " [Merged]";
     app.beginUndoGroup("Merge Layers");
     var lockedCount = 0;
+    // Exact per-layer lock snapshot. The old failure path relocked every
+    // selected layer, turning originally unlocked layers locked.
+    var lockSnapshot = {};
+    for (var ls = 0; ls < sel.length; ls++) {
+        try { lockSnapshot[sel[ls].id] = !!sel[ls].locked; } catch (eLockSnap) {}
+    }
+    function restoreMergeLocks() {
+        for (var rl = 0; rl < sel.length; rl++) {
+            var id = null;
+            try { id = sel[rl].id; } catch (eId) { continue; }
+            if (lockSnapshot[id] !== undefined) setLayerLocked(sel[rl], lockSnapshot[id]);
+        }
+    }
     try {
         // precompose() needs the layers editable; remember which ones were locked.
         for (var u = 0; u < sel.length; u++) {
@@ -614,88 +841,114 @@ function mergeSelectedLayers() {
         var knownIds = collectCompSourceIds(comp);
         comp.layers.precompose(indices, mergedName, true);
         var newLayer = findPrecompLayer(comp, knownIds, mergedName);
-        if (!newLayer) return "Error: Merge ran but the merged pre-comp layer could not be found.";
+        if (!newLayer) {
+            restoreMergeLocks();
+            return "Error: Merge ran but the merged pre-comp layer could not be found.";
+        }
         try { newLayer.name = mergedName; } catch (eN) {}
         if (lockedCount > 0) setLayerLocked(newLayer, true);
         return "Merged " + indices.length + " layer(s) into \"" + mergedName + "\"." +
             (lockedCount > 0 ? " The merged layer is locked because its source layers were." : "");
     } catch (err) {
-        // Put the locks back if precompose() failed halfway.
-        if (lockedCount > 0) {
-            for (var rl = 0; rl < sel.length; rl++) { try { sel[rl].locked = true; } catch (eRelock) {} }
-        }
+        // Put the exact original lock state back if precompose() failed halfway.
+        restoreMergeLocks();
         return "Error: " + err.toString();
     } finally {
         app.endUndoGroup();
     }
 }
 
-// Split selected layers at comp markers (optionally only this tool's markers)
-// or at a fixed interval. Trim/remap state is left to AE's splitSource().
-function splitLayersAtMarkers(mode, intervalSec, toolOnly) {
+// Split planning happens in Rust; this reads the selection/markers and applies
+// the returned per-layer time list. Lock state is restored by layer id.
+function readSplitInputs(mode, intervalSec, toolOnly) {
     var comp = getActiveComp();
     if (!comp) return "Error: Open a comp first.";
     var sel = comp.selectedLayers;
     if (!sel || sel.length === 0) return "Error: Select layer(s) to split.";
     var useMarkers = (String(mode || "markers").toLowerCase() !== "interval");
     var onlyTool = (toolOnly === true || toolOnly === "true" || toolOnly === 1);
-    var interval = parseFloat(intervalSec);
-    if (!useMarkers && !(interval > 0)) return "Error: Enter a split interval greater than 0 seconds.";
-
-    var markerTimes = [];
+    var markers = [];
     if (useMarkers) {
         var mk = comp.markerProperty;
         for (var k = 1; k <= mk.numKeys; k++) {
-            var v = null, mt = 0;
-            try { v = mk.keyValue(k); mt = mk.keyTime(k); } catch (eM) { continue; }
-            if (onlyTool && !ttMarkerIsTool(v)) continue;
-            markerTimes.push(mt);
+            try {
+                if (onlyTool) {
+                    var mv = mk.keyValue(k);
+                    if (!ttMarkerIsTool(mv) && !ttMarkerIsLegacyBeat(mv)) continue;
+                }
+                markers.push(mk.keyTime(k));
+            } catch (eM) {}
         }
-        markerTimes.sort(function (a, b) { return a - b; });
-        if (markerTimes.length === 0) return "Error: No suitable comp markers found. Generate beat markers first or choose a fixed interval.";
+        if (markers.length === 0) return "Error: No suitable comp markers found. Generate beat markers first or choose a fixed interval.";
     }
-
+    var fd = 0;
+    try { fd = comp.frameDuration; } catch (eF) {}
+    if (!(fd > 0)) return "Error: The comp has no valid frame duration.";
     var layers = [];
-    for (var i = 0; i < sel.length; i++) layers.push({ id: sel[i].id, name: sel[i].name });
-    var oldTime = comp.time;
-    var fd = comp.frameDuration;
+    for (var i = 0; i < sel.length; i++) {
+        try {
+            var inPoint = sel[i].inPoint, outPoint = sel[i].outPoint;
+            // A normal clip cannot be split past its source media. Remapped
+            // layers are left alone: their layer time and source time differ.
+            try {
+                if (!sel[i].timeRemapEnabled && sel[i].source && sel[i].source.duration > 0) {
+                    var sourceEnd = inPoint + sel[i].source.duration;
+                    if (sourceEnd < outPoint) outPoint = sourceEnd;
+                }
+            } catch (eSrcEnd) {}
+            if (!(outPoint > inPoint)) continue;
+            layers.push({ id: sel[i].id, name: sel[i].name, inPoint: inPoint, outPoint: outPoint });
+        } catch (eL) {}
+    }
+    if (layers.length === 0) return "Error: No selected layer has a valid time range.";
+    return ttJsonStringify({
+        layers: layers, markers: markers, useMarkers: useMarkers,
+        interval: parseFloat(intervalSec) || 0, frameDuration: fd
+    });
+}
 
+function applySplitPlan(planJson) {
+    var comp = getActiveComp();
+    if (!comp) return "Error: Open a comp first.";
+    var plan = null;
+    try { plan = ttJsonParse(planJson); } catch (eP) { return "Error: Invalid split data."; }
+    var layers = (plan && plan.layers) || [];
+    if (layers.length === 0) return "Error: No layers to split.";
+    var oldTime = comp.time;
+    var snapshot = ttSnapshotLocks(comp);
+    var lockedNames = {};
+    var lockedBases = {};
+    for (var q = 0; q < layers.length; q++) {
+        var orig = findLayerById(comp, layers[q].id);
+        if (orig && layerIsLocked(orig)) {
+            lockedNames[layers[q].name] = true;
+            lockedBases[layers[q].name] = true;
+        }
+    }
     app.beginUndoGroup("Split Layers At Markers");
     try {
         var splits = 0, processed = 0, skipped = 0;
-        for (var li = 0; li < layers.length; li++) {
-            var layer = findLayerById(comp, layers[li].id);
+        for (var i = 0; i < layers.length; i++) {
+            var item = layers[i];
+            var times = item.times || [];
+            if (times.length === 0) continue;
+            var layer = findLayerById(comp, item.id);
             if (!layer) { skipped++; continue; }
             var wasLocked = layerIsLocked(layer);
             if (wasLocked && !setLayerLocked(layer, false)) { skipped++; continue; }
-            var inP = 0, outP = 0;
-            try { inP = layer.inPoint; outP = layer.outPoint; } catch (eT) { skipped++; continue; }
-            var points = [];
-            if (useMarkers) {
-                for (var m = 0; m < markerTimes.length; m++) {
-                    if (markerTimes[m] > inP + fd * 0.5 && markerTimes[m] < outP - fd * 0.5) points.push(markerTimes[m]);
-                }
-            } else {
-                for (var t2 = inP + interval; t2 < outP - fd * 0.5; t2 += interval) points.push(t2);
-            }
-            var layerSplits = 0;
-            for (var p = points.length - 1; p >= 0; p--) {
-                var live = findLayerById(comp, layers[li].id);
+            var count = 0;
+            for (var t = times.length - 1; t >= 0; t--) {
+                var live = findLayerById(comp, item.id);
                 if (!live) break;
                 try {
-                    comp.time = points[p];
+                    comp.time = times[t];
                     live.splitSource();
                     splits++;
-                    layerSplits++;
+                    count++;
                 } catch (eSplit) {}
             }
-            comp.time = oldTime;
-            if (layerSplits > 0) processed++;
-            if (wasLocked) {
-                for (var rl = 1; rl <= comp.numLayers; rl++) {
-                    try { if (comp.layer(rl).name === layers[li].name) comp.layer(rl).locked = true; } catch (eRl) {}
-                }
-            }
+            try { comp.time = oldTime; } catch (eT) {}
+            if (count > 0) processed++; else skipped++;
         }
         if (splits < 1) return "Error: No splits were made. Check the layer ranges and marker times.";
         return "Split " + processed + " layer(s) at " + splits + " point(s)." + (skipped > 0 ? " Skipped " + skipped + "." : "");
@@ -704,6 +957,17 @@ function splitLayersAtMarkers(mode, intervalSec, toolOnly) {
     } finally {
         try { comp.time = oldTime; } catch (eTime) {}
         app.endUndoGroup();
+        ttRestoreLocks(comp, snapshot, lockedNames);
+        // splitSource() creates new layers with new ids ("Name 2", ...).
+        // The snapshot cannot cover them, so relock every piece derived from
+        // a source layer that was originally locked.
+        for (var base in lockedBases) {
+            for (var li = 1; li <= comp.numLayers; li++) {
+                var piece = null, pieceName = "";
+                try { piece = comp.layer(li); pieceName = String(piece.name); } catch (ePiece) { continue; }
+                if (pieceName === base || pieceName.indexOf(base + " ") === 0) setLayerLocked(piece, true);
+            }
+        }
     }
 }
 
@@ -878,8 +1142,9 @@ function countCompUsage(compItem) {
     return count;
 }
 
-// anime mode: frame blend + pixel motion + precomp + time remap speed
-function applyTwixtorClips(mode, speedPercent, useSourceResolution) {
+// Rust computes the remap; this applies it together with the AE-only precompose
+// and resolution work. Source dimensions are read before each precompose.
+function readTwixtorShots() {
     var comp = getActiveComp();
     if (!comp) return "Error: Select a composition first.";
     if (isGeneratedFlowframeName(comp.name)) {
@@ -887,112 +1152,125 @@ function applyTwixtorClips(mode, speedPercent, useSourceResolution) {
     }
     var sel = comp.selectedLayers;
     if (!sel || sel.length === 0) return "Error: Select your flowframe clip(s) first.";
-    var speed = Math.max(1, Math.min(400, parseFloat(speedPercent) || 100)) / 100;
-    // Comp-level frame blending / motion blur are switched on for the operation
-    // and restored afterwards, so the project is left as it was before the run.
+    var fd = 0;
+    try { fd = comp.frameDuration; } catch (eF) {}
+    if (!(fd > 0)) return "Error: The comp has no valid frame duration.";
+    var shots = [];
+    for (var i = 0; i < sel.length; i++) {
+        if (!isValidFlowframeLayer(sel[i])) continue;
+        try {
+            shots.push({
+                index: sel[i].index, name: sel[i].name,
+                inPoint: sel[i].inPoint, outPoint: sel[i].outPoint, frameDuration: fd
+            });
+        } catch (eL) {}
+    }
+    if (shots.length === 0) {
+        return "Error: No layers were processed. Select normal source clips in the main comp, not already-generated Twixtor clips.";
+    }
+    return ttJsonStringify({ shots: shots });
+}
+
+function applyTwixtorPlan(planJson, mode, useSourceResolution) {
+    var comp = getActiveComp();
+    if (!comp) return "Error: Select a composition first.";
+    var plan = null;
+    try { plan = ttJsonParse(planJson); } catch (eP) { return "Error: Invalid Twixtor data."; }
+    var shots = (plan && plan.shots) || [];
+    if (shots.length === 0) return "Error: No layers were processed.";
+    var useSource = (useSourceResolution === true || useSourceResolution === "true" || useSourceResolution === 1);
     var prevCompFrameBlending = false, prevCompMotionBlur = false;
     try { prevCompFrameBlending = !!comp.frameBlending; prevCompMotionBlur = !!comp.motionBlur; } catch (ePref) {}
+    var snapshot = ttSnapshotLocks(comp);
+    var lockedPrecomps = {};
     app.beginUndoGroup("Auto Flowframe");
     try {
         var applied = 0, skipped = 0;
         try { comp.frameBlending = true; comp.motionBlur = true; } catch (eCompFb) {}
-        var shots = [];
-        for (var i = 0; i < sel.length; i++) {
-            var sl = sel[i];
-            if (!isValidFlowframeLayer(sl)) continue;
-            shots.push({ index: sl.index, name: sl.name, inPt: sl.inPoint, outPt: sl.outPoint,
-                sourceWidth: (sl.source && sl.source.width) ? sl.source.width : comp.width,
-                sourceHeight: (sl.source && sl.source.height) ? sl.source.height : comp.height,
-                sourcePixelAspect: (sl.source && sl.source.pixelAspect) ? sl.source.pixelAspect : comp.pixelAspect });
-        }
-        if (shots.length < 1) return "Error: No layers were processed. Select normal source clips in the main comp, not already-generated Twixtor clips.";
         shots.sort(function (a, b) { return b.index - a.index; });
 
         for (var s = 0; s < shots.length; s++) {
             var shot = shots[s];
+            var layer = null;
+            try { layer = comp.layer(shot.index); } catch (eL) { layer = null; }
+            if (!layer || !isValidFlowframeLayer(layer)) { skipped++; continue; }
+            var wasLocked = layerIsLocked(layer);
+            if (wasLocked && !setLayerLocked(layer, false)) { skipped++; continue; }
+
+            var sourceWidth = 0, sourceHeight = 0, sourcePixelAspect = 0;
             try {
-                var layer = comp.layer(shot.index);
-                if (!isValidFlowframeLayer(layer)) { skipped++; continue; }
-                var wasLocked = false;
-                try { wasLocked = !!layer.locked; } catch (eLR) {}
-                if (wasLocked) { try { layer.locked = false; } catch (eLU) {} }
-
-                try { layer.motionBlur = true; } catch (eMb) {}
-                try { layer.frameBlending = true; } catch (eFb) {}
-                if (mode === "anime") {
-                    try { layer.frameBlendingType = FrameBlendingType.PIXEL_MOTION; } catch (eFbt) {}
+                if (layer.source) {
+                    sourceWidth = layer.source.width || 0;
+                    sourceHeight = layer.source.height || 0;
+                    sourcePixelAspect = layer.source.pixelAspect || 0;
                 }
+            } catch (eSrcDims) {}
 
-                var preName = shot.name + " [Flowframe]";
-                var knownIds = collectCompSourceIds(comp);
-                try { comp.layers.precompose([shot.index], preName, true); } catch (ePre) {
-                    if (wasLocked) { try { layer.locked = true; } catch (eRl) {} }
-                    skipped++;
-                    continue;
-                }
-                var newLayer = findPrecompLayer(comp, knownIds, preName);
-                if (!newLayer) { skipped++; continue; }
-                if (wasLocked) { setLayerLocked(newLayer, false); }
-
-                var srcComp = null;
-                try { srcComp = newLayer.source; } catch (eSrc2) {}
-                if (srcComp && srcComp instanceof CompItem) {
-                    // The precomp was just created for this layer. Only resize it
-                    // when the user asked for source resolution and nothing else
-                    // references the comp.
-                    var exclusiveSource = true;
-                    try { exclusiveSource = countCompUsage(srcComp) <= 1; } catch (eUse) {}
-                    if (useSourceResolution && exclusiveSource) {
-                        try { if (shot.sourceWidth > 0) srcComp.width = Math.round(shot.sourceWidth); } catch (eW) {}
-                        try { if (shot.sourceHeight > 0) srcComp.height = Math.round(shot.sourceHeight); } catch (eH) {}
-                        try { if (shot.sourcePixelAspect > 0) srcComp.pixelAspect = shot.sourcePixelAspect; } catch (ePA) {}
-                    }
-                    if (exclusiveSource) {
-                        try { srcComp.displayStartTime = shot.inPt; } catch (eSD) {}
-                    }
-
-                    // Time remap: two keys, source time 0 at the in point and
-                    // (duration * speed) at the out point, LINEAR interpolation.
-                    try { if (!newLayer.timeRemapEnabled) newLayer.timeRemapEnabled = true; } catch (eTrOn) {}
-                    var tr = null;
-                    try { tr = newLayer.property("ADBE Time Remapping"); } catch (eTr) {}
-                    if (tr) {
-                        var layerDur = 0;
-                        try { layerDur = newLayer.outPoint - newLayer.inPoint; } catch (eLd) {}
-                        if (layerDur > 0) {
-                            try {
-                                while (tr.numKeys > 0) tr.removeKey(1);
-                            } catch (eClear) {}
-                            try {
-                                tr.setValueAtTime(newLayer.inPoint, 0);
-                                var remapOut = layerDur * speed;
-                                try {
-                                    tr.setValueAtTime(newLayer.outPoint, remapOut);
-                                } catch (eOutPt) {
-                                    tr.setValueAtTime(newLayer.outPoint - comp.frameDuration, remapOut);
-                                }
-                                for (var k = 1; k <= tr.numKeys; k++) {
-                                    tr.setInterpolationTypeAtKey(k, KeyframeInterpolationType.LINEAR, KeyframeInterpolationType.LINEAR);
-                                }
-                            } catch (eRemap) {}
-                        }
-                    }
-                }
-                try { newLayer.name = shot.name + " [Flowframe]"; } catch (eNm) {}
-                setLayerLocked(newLayer, wasLocked);
-                applied++;
-            } catch (eShot) {
-                skipped++;
+            try { layer.motionBlur = true; } catch (eMb) {}
+            try { layer.frameBlending = true; } catch (eFb) {}
+            if (mode === "anime") {
+                try { layer.frameBlendingType = FrameBlendingType.PIXEL_MOTION; } catch (eFbt) {}
             }
+
+            var preName = shot.name + " [Flowframe]";
+            if (wasLocked) lockedPrecomps[preName] = true;
+            var knownIds = collectCompSourceIds(comp);
+            try {
+                comp.layers.precompose([shot.index], preName, true);
+            } catch (ePre) {
+                setLayerLocked(layer, wasLocked);
+                skipped++;
+                continue;
+            }
+            var newLayer = findPrecompLayer(comp, knownIds, preName);
+            if (!newLayer) { skipped++; continue; }
+            if (wasLocked) setLayerLocked(newLayer, false);
+
+            var srcComp = null;
+            try { srcComp = newLayer.source; } catch (eSrc2) {}
+            if (srcComp && srcComp instanceof CompItem) {
+                var exclusiveSource = true;
+                try { exclusiveSource = countCompUsage(srcComp) <= 1; } catch (eUse) {}
+                if (useSource && exclusiveSource) {
+                    try { if (sourceWidth > 0) srcComp.width = Math.round(sourceWidth); } catch (eW) {}
+                    try { if (sourceHeight > 0) srcComp.height = Math.round(sourceHeight); } catch (eH) {}
+                    try { if (sourcePixelAspect > 0) srcComp.pixelAspect = sourcePixelAspect; } catch (ePA) {}
+                }
+                if (exclusiveSource) {
+                    try { srcComp.displayStartTime = shot.inTime; } catch (eSD) {}
+                }
+
+                try { if (!newLayer.timeRemapEnabled) newLayer.timeRemapEnabled = true; } catch (eTrOn) {}
+                var tr = null;
+                try { tr = newLayer.property("ADBE Time Remapping"); } catch (eTr) {}
+                if (tr) {
+                    try { while (tr.numKeys > 0) tr.removeKey(1); } catch (eClear) {}
+                    try {
+                        tr.setValueAtTime(shot.inTime, shot.remapIn);
+                        try {
+                            tr.setValueAtTime(shot.outTime, shot.remapOut);
+                        } catch (eOutPt) {
+                            tr.setValueAtTime(shot.outTime - comp.frameDuration, shot.remapOut);
+                        }
+                        for (var k = 1; k <= tr.numKeys; k++) {
+                            tr.setInterpolationTypeAtKey(k, KeyframeInterpolationType.LINEAR, KeyframeInterpolationType.LINEAR);
+                        }
+                    } catch (eRemap) {}
+                }
+            }
+            try { newLayer.name = shot.name + " [Flowframe]"; } catch (eNm) {}
+            setLayerLocked(newLayer, wasLocked);
+            applied++;
         }
         if (applied < 1) return "Error: No layers were processed." + (skipped > 0 ? " Skipped: " + skipped + "." : "");
-        return "Auto Flowframe applied to " + applied + " layer(s). [Engine v1]" + (skipped > 0 ? " Skipped: " + skipped + "." : "");
+        return "Auto Flowframe applied to " + applied + " layer(s). [Engine v2]" + (skipped > 0 ? " Skipped: " + skipped + "." : "");
     } catch (err) {
         return "Error: " + err.toString();
     } finally {
         app.endUndoGroup();
         try { comp.frameBlending = prevCompFrameBlending; } catch (eRestoreFb) {}
         try { comp.motionBlur = prevCompMotionBlur; } catch (eRestoreMb) {}
+        ttRestoreLocks(comp, snapshot, lockedPrecomps);
     }
 }
 
@@ -1137,9 +1415,9 @@ function findAmplitudeSlider(comp, audioIndex) {
 // panel when the property still cannot be found.
 function diagnoseAudioAmplitude() {
     var comp = getActiveComp();
-    if (!comp) return JSON.stringify({ ok: false, compName: null, error: "No active composition." });
+    if (!comp) return ttJsonStringify({ ok: false, compName: null, error: "No active composition." });
     var d = findAmplitudeSlider(comp);
-    return JSON.stringify({
+    return ttJsonStringify({
         ok: d.ok,
         compName: comp.name,
         stage: d.stage,
@@ -1162,14 +1440,14 @@ function checkAudioAmplitude() {
     var d = findAmplitudeSlider(comp);
     if (!d.ok) {
         if (d.stage === "layer") {
-            return JSON.stringify({ found: false, ready: false, status: "Audio Amplitude layer not found", detail: d.detail });
+            return ttJsonStringify({ found: false, ready: false, status: "Audio Amplitude layer not found", detail: d.detail });
         }
         if (d.stage === "zero-keys") {
-            return JSON.stringify({ found: true, ready: false, status: "No usable amplitude keyframes found", layerName: d.layer, keyCount: Math.max(0, d.numKeys), detail: d.detail });
+            return ttJsonStringify({ found: true, ready: false, status: "No usable amplitude keyframes found", layerName: d.layer, keyCount: Math.max(0, d.numKeys), detail: d.detail });
         }
-        return JSON.stringify({ found: true, ready: false, status: "No usable amplitude keyframes found", layerName: d.layer, keyCount: 0, detail: d.detail });
+        return ttJsonStringify({ found: true, ready: false, status: "No usable amplitude keyframes found", layerName: d.layer, keyCount: 0, detail: d.detail });
     }
-    return JSON.stringify({ found: true, ready: true, status: "Audio Amplitude detected — ready to analyze", layerName: d.layer, keyCount: d.numKeys });
+    return ttJsonStringify({ found: true, ready: true, status: "Audio Amplitude detected — ready to analyze", layerName: d.layer, keyCount: d.numKeys });
 }
 
 // ========================= BEATMARK PRO =========================
@@ -1188,170 +1466,107 @@ function listAudioLayers(audioIndex) {
             }
         } catch (eL) {}
     }
-    return JSON.stringify({
+    return ttJsonStringify({
         layers: items,
         amp: { ok: d.ok, layerName: d.layer, numKeys: d.numKeys, stage: d.stage, detail: d.detail, candidates: d.candidates, matched: d.matched }
     });
 }
 
-// Generate beat markers from real amplitude keyframes.
-// opts: { audioIndex, mode ("strongest"|"all"), naming ("default"|"custom"|"sequential"),
-//         nameValue, coloring ("random"|"single"|"strength"), colorValue,
-//         prominence (1-10), everyN (1-16), target ("comp"|"layer") }
-function generateBeatMarkers(optsJson) {
+// The panel reads the series, plans in Rust, and only then asks this to place
+// markers. Nothing here decides thresholds or times.
+function readCompTiming() {
     var comp = getActiveComp();
     if (!comp) return "Error: Open a comp first.";
-    var opts;
-    try { opts = JSON.parse(optsJson); } catch (eO) { return "Error: Invalid options."; }
+    var fd = 0;
+    try { fd = comp.frameDuration; } catch (eF) {}
+    if (!(fd > 0)) return "Error: The comp has no valid frame duration.";
+    return ttJsonStringify({ duration: comp.duration, frameDuration: fd, time: comp.time, name: comp.name });
+}
 
-    // validate selected audio layer
-    var audioLayer = null;
-    var ai = parseInt(opts.audioIndex, 10);
-    if (ai >= 1) {
-        try { audioLayer = comp.layer(ai); } catch (eA) { audioLayer = null; }
-        if (audioLayer && !((audioLayer instanceof AVLayer) && audioLayer.hasAudio)) {
-            return "Error: Selected layer \"" + audioLayer.name + "\" is not an audio layer. Pick an audio layer from the dropdown.";
-        }
-    }
-    if (!audioLayer) return "Error: Select an audio layer first.";
-
-    // locate amplitude slider (real keyframes, not simulated). The selected
-    // audio layer is used to prefer the matching amplitude layer when several exist.
+function readAmplitudeSeries(audioIndex) {
+    var comp = getActiveComp();
+    if (!comp) return "Error: Open a comp first.";
+    var ai = parseInt(audioIndex, 10) || 0;
     var d = findAmplitudeSlider(comp, ai);
-    if (!d.ok) {
-        if (d.stage === "layer") return "Error: No amplitude layer. Create one from the Beats tab (Generate Audio Amplitude Layer) or with Animation > Keyframe Assistant > Convert Audio to Keyframes.";
-        return "Error: No usable amplitude keyframes found on " + (d.layer || "the Audio Amplitude layer") + ". " + (d.detail || "");
-    }
+    if (!d.ok) return "Error: " + (d.detail || "No usable amplitude keyframes found.");
     var slider = d.slider;
+    var times = [], values = [];
+    for (var k = 1; k <= slider.numKeys; k++) {
+        try {
+            var t = slider.keyTime(k), v = slider.keyValue(k);
+            if (isFinite(t) && isFinite(v)) { times.push(t); values.push(v); }
+        } catch (eK) {}
+    }
+    if (times.length < 4) return "Error: Not enough amplitude keyframes to analyze (" + times.length + ").";
+    var fd = 0;
+    try { fd = comp.frameDuration; } catch (eF2) {}
+    if (!(fd > 0)) return "Error: The comp has no valid frame duration.";
+    var compTimes = [], layerTimes = [];
+    try {
+        var cm = comp.markerProperty;
+        for (var c = 1; c <= cm.numKeys; c++) compTimes.push(cm.keyTime(c));
+    } catch (eC) {}
+    try {
+        if (ai >= 1) {
+            var audioLayer = comp.layer(ai);
+            var lm = audioLayer.markerProperty;
+            for (var l = 1; l <= lm.numKeys; l++) layerTimes.push(lm.keyTime(l));
+        }
+    } catch (eL) {}
+    return ttJsonStringify({
+        ok: true, layerName: d.layer, times: times, values: values,
+        frameDuration: fd, compDuration: comp.duration,
+        existingCompTimes: compTimes, existingLayerTimes: layerTimes
+    });
+}
 
-    var prominence = Math.max(1, Math.min(10, parseFloat(opts.prominence) || 5));
-    var everyN = Math.max(1, Math.min(16, parseInt(opts.everyN, 10) || 1));
-    var target = (String(opts.target || "comp").toLowerCase() === "layer") ? "layer" : "comp";
+function applyBeatMarkers(markersJson, target, audioIndex) {
+    var comp = getActiveComp();
+    if (!comp) return "Error: Open a comp first.";
+    var markers = null;
+    try { markers = ttJsonParse(markersJson); } catch (eP) { return "Error: Invalid marker data."; }
+    if (!markers || markers.length === 0) return ttJsonStringify({ placed: 0, skipped: 0 });
+    var onLayer = (String(target || "comp").toLowerCase() === "layer");
+    var audioLayer = null;
+    if (onLayer) {
+        try { audioLayer = comp.layer(parseInt(audioIndex, 10)); } catch (eA) { audioLayer = null; }
+        if (!audioLayer) return "Error: Audio layer not found.";
+    }
+    var markerProp = onLayer ? audioLayer.markerProperty : comp.markerProperty;
+    var fd = 0;
+    try { fd = comp.frameDuration; } catch (eF) {}
+    if (!(fd > 0)) return "Error: The comp has no valid frame duration.";
+    var existing = {};
+    try {
+        for (var k = 1; k <= markerProp.numKeys; k++) {
+            existing[Math.round(markerProp.keyTime(k) / fd)] = true;
+        }
+    } catch (eM) {}
 
     app.beginUndoGroup("Generate Beat Markers");
     try {
-        // read real keyframes
-        var samples = [];
-        var maxV = -9999, minV = 9999, sumV = 0;
-        for (var k = 1; k <= slider.numKeys; k++) {
-            var t = slider.keyTime(k);
-            var v = slider.keyValue(k);
-            samples.push({ t: t, v: v });
-            sumV += v;
-            if (v > maxV) maxV = v;
-            if (v < minV) minV = v;
-        }
-        if (samples.length < 4) return "Error: Not enough amplitude keyframes to analyze.";
-        var avgV = sumV / samples.length;
-        var range = maxV - minV;
-        if (range <= 0) return "Error: Amplitude data has no variation (all values equal).";
-
-        // Threshold derived from the Prominence slider (1-10), which replaces the
-        // old fixed sens = 3 / 8 magic numbers.
-        var factor = 0.30 + (prominence - 1) * 0.055;
-        factor += (opts.mode === "strongest") ? 0.10 : -0.05;
-        factor = Math.max(0.05, Math.min(0.99, factor));
-        var strongThreshold = minV + range * factor;
-        var minGap = opts.mode === "strongest" ? 0.30 : 0.15; // seconds between beats
-
-        var detected = [];
-        var lastBeat = -99;
-        for (var p = 1; p < samples.length - 1; p++) {
-            var cur = samples[p];
-            var prev = samples[p - 1], next = samples[p + 1];
-            if (cur.v >= strongThreshold && cur.v >= prev.v && cur.v >= next.v) {
-                var tFrame = Math.round(cur.t / comp.frameDuration) * comp.frameDuration;
-                if (tFrame - lastBeat >= minGap) {
-                    detected.push({ t: tFrame, strength: range > 0 ? (cur.v - minV) / range : 0 });
-                    lastBeat = tFrame;
-                }
-            }
-        }
-        if (detected.length < 1) return "Error: No qualifying amplitude peaks found. Lower Prominence or try All Beats.";
-
-        // "every Nth beat" filter, applied after detection in time order.
-        var beatTimes = [];
-        for (var e = 0; e < detected.length; e++) {
-            if (everyN <= 1 || (e % everyN) === 0) beatTimes.push(detected[e]);
-        }
-
-        // BPM readout from the median gap between the beats that will be marked.
-        var bpm = 0;
-        if (beatTimes.length >= 2) {
-            var gaps = [];
-            for (var g = 1; g < beatTimes.length; g++) gaps.push(beatTimes[g].t - beatTimes[g - 1].t);
-            gaps.sort(function (a, b) { return a - b; });
-            var median = gaps[Math.floor(gaps.length / 2)];
-            if (median > 0) {
-                bpm = 60 / median;
-                while (bpm < 60) bpm *= 2;
-                while (bpm > 180) bpm /= 2;
-                bpm = Math.round(bpm * 10) / 10;
-            }
-        }
-
-        // Marker target: comp markers or the chosen audio layer's own markers.
-        var markerProp = (target === "layer") ? audioLayer.markerProperty : comp.markerProperty;
-        if (!markerProp) return "Error: Could not access the marker property on the selected target.";
-
-        // existing markers on the target (avoid duplicates, preserve unrelated markers)
-        var existing = {};
-        for (var k2 = 1; k2 <= markerProp.numKeys; k2++) {
-            existing[Math.round(markerProp.keyTime(k2) / comp.frameDuration)] = true;
-        }
-
-        // marker colors: AE comp/layer MarkerValue supports LabelColors 0-16.
-        var COLORS = {
-            red: 1, yellow: 2, aqua: 3, pink: 4, lavender: 5,
-            peach: 6, seafoam: 7, blue: 8, green: 9, purple: 10,
-            orange: 11, brown: 12, fuchsia: 13, cyan: 14,
-            sandstone: 15, darkgreen: 16
-        };
-        var STRENGTH_LADDER = [COLORS.red, COLORS.orange, COLORS.yellow, COLORS.aqua, COLORS.blue]; // strong -> weak
-
-        var naming = opts.naming || "default";
-        var baseName = naming === "custom" ? String(opts.nameValue || "Beat") : "Beat";
-        var prefix = naming === "sequential" ? String(opts.nameValue || "Scene") : "";
-        var coloring = opts.coloring || "single";
-        var singleColor = COLORS[(opts.colorValue || "aqua").toLowerCase()];
-        if (singleColor === undefined) singleColor = COLORS.aqua;
-
         var placed = 0, skipped = 0;
-        for (var b = 0; b < beatTimes.length; b++) {
-            var bt = beatTimes[b];
-            var frameIdx = Math.round(bt.t / comp.frameDuration);
-            if (existing[frameIdx]) { skipped++; continue; }
+        for (var i = 0; i < markers.length; i++) {
+            var marker = markers[i];
+            var time = Number(marker.time);
+            var frame = Math.round(time / fd);
+            if (!isFinite(time) || existing[frame]) { skipped++; continue; }
             try {
-                var label = "Beat";
-                if (naming === "custom") label = baseName;
-                else if (naming === "sequential") label = prefix + " " + (placed + 1);
+                var label = String(marker.label || "Beat");
                 var mv = new MarkerValue(label);
-                // The trailing tag identifies tool-created markers so Clear Markers
-                // (and the align/split tools) can leave user markers alone.
-                mv.comment = ttMarkerComment(label);
-                if (coloring === "single") {
-                    mv.labelColor = singleColor;
-                } else if (coloring === "strength") {
-                    // Red = strong, progressively weaker beats get cooler colors
-                    var ladderIdx = Math.min(STRENGTH_LADDER.length - 1, Math.floor((1 - bt.strength) * STRENGTH_LADDER.length));
-                    mv.labelColor = STRENGTH_LADDER[ladderIdx];
-                } else if (coloring === "random") {
-                    mv.labelColor = 1 + Math.floor(Math.random() * 16);
-                }
-                markerProp.setValueAtTime(bt.t, mv);
-                existing[frameIdx] = true;
+                var comment = String(marker.comment || "");
+                if (comment.indexOf(TT_MARKER_TAG) < 0) comment = ttMarkerComment(label);
+                mv.comment = comment;
+                var color = parseInt(marker.labelColor, 10);
+                mv.labelColor = (color >= 1 && color <= 16) ? color : 3;
+                markerProp.setValueAtTime(time, mv);
+                existing[frame] = true;
                 placed++;
-            } catch (eM) {}
+            } catch (eSet) {
+                skipped++;
+            }
         }
-        var where = (target === "layer") ? (" on layer \"" + audioLayer.name + "\"") : " at comp level";
-        if (placed < 1 && skipped > 0) {
-            return JSON.stringify({ ok: true, placed: 0, skipped: skipped, beats: beatTimes.length, bpm: bpm, target: target, ampLayer: d.layer,
-                message: "No new markers placed — all detected beat times already have markers" + where + "." });
-        }
-        var msg = "Created " + placed + " marker(s)" + where + "." + (skipped > 0 ? " Skipped " + skipped + " duplicate(s)." : "") +
-            (bpm > 0 ? " Tempo ~" + bpm + " BPM." : "") + (d.candidates > 1 ? " " + d.detail : "");
-        return JSON.stringify({ ok: true, placed: placed, skipped: skipped, beats: beatTimes.length, bpm: bpm, target: target,
-            ampLayer: d.layer, ampMatched: d.matched, message: msg });
+        return ttJsonStringify({ placed: placed, skipped: skipped });
     } catch (err) {
         return "Error: " + err.toString();
     } finally {
@@ -1371,7 +1586,7 @@ function generateAudioAmplitudeLayer(regenerate, audioIndex) {
     // existing usable amplitude layer?
     var existing = findAmplitudeSlider(comp, ai);
     if (existing.ok && regenerate !== true && regenerate !== "true") {
-        return JSON.stringify({ confirm: true, reuse: true, layerName: existing.layer, numKeys: existing.numKeys,
+        return ttJsonStringify({ confirm: true, reuse: true, layerName: existing.layer, numKeys: existing.numKeys,
             message: "A usable Audio Amplitude layer already exists (" + existing.layer + ", " + existing.numKeys + " keys)." });
     }
 
@@ -1513,7 +1728,7 @@ function removeAmpLayers(confirmed) {
             try { if (isAmplitudeLayer(l)) names.push(l.name); } catch (eL) {}
         }
         if (names.length === 0) return "No Audio Amplitude layers found (the effect parade is checked, not just the name).";
-        return JSON.stringify({ confirm: true, layers: names });
+        return ttJsonStringify({ confirm: true, layers: names });
     }
     app.beginUndoGroup("Remove Amp Layers");
     try {
@@ -1547,7 +1762,7 @@ function alignClipsToBeats(fitSpan) {
     for (var k = 1; k <= mk.numKeys; k++) {
         var v = null, t = 0;
         try { v = mk.keyValue(k); t = mk.keyTime(k); } catch (eV) { continue; }
-        if (v && ttMarkerIsTool(v)) beats.push(t);
+        if (v && (ttMarkerIsTool(v) || ttMarkerIsLegacyBeat(v))) beats.push(t);
     }
     if (beats.length < 2) return "Error: Need at least 2 tool-generated beat markers on the comp. Run Generate Beat Markers first.";
     var sel = comp.selectedLayers;
@@ -1634,85 +1849,122 @@ function toValueArray(v, dim) {
     return arr;
 }
 
-// Apply cubic-bezier easing (cp1x, cp1y, cp2x, cp2y) to selected keyframe segments.
-function applyEasingToKeyframes(cp1x, cp1y, cp2x, cp2y, outInfluence, inInfluence, startSlope, endSlope) {
+// Read the segment geometry once; Rust turns the curve into speeds, then
+// applyEasingPlan walks the same properties in the same order and writes them.
+function readEasingSegments() {
     var comp = getActiveComp();
     if (!comp) return "Error: Open a comp first.";
     var sel = comp.selectedLayers;
-    if (!sel || sel.length === 0) return "Error: Select layer(s) with keyframes. Selected keys are used when present; keys do not need to be selected.";
-    app.beginUndoGroup("Apply Easing To Keyframes");
-    try {
-        var affectedSegments = 0;
-        for (var i = 0; i < sel.length; i++) {
-            var layer = sel[i];
-            // Full recursion: effects, masks, text animators and shape contents.
-            var props = [];
-            try { collectKeyedProperties(layer, props); } catch (eCol) {}
-            for (var p = 0; p < props.length; p++) {
-                affectedSegments += applyEasingToProperty(props[p], cp1x, cp1y, cp2x, cp2y, outInfluence, inInfluence, startSlope, endSlope, comp);
+    if (!sel || sel.length === 0) return "Error: Select layer(s) with keyframes.";
+    var segments = [];
+    for (var i = 0; i < sel.length; i++) {
+        var props = [];
+        try { collectKeyedProperties(sel[i], props); } catch (eCol) {}
+        for (var p = 0; p < props.length; p++) {
+            var prop = props[p];
+            if (!prop || prop.numKeys < 2) continue;
+            var keys = null;
+            try {
+                if (prop.selectedKeys && prop.selectedKeys.length > 0) keys = prop.selectedKeys;
+            } catch (eSelKeys) {}
+            if (!keys) {
+                keys = [];
+                for (var kk = 1; kk <= prop.numKeys; kk++) keys.push(kk);
+            }
+            if (keys.length < 2) continue;
+            for (var k = 0; k < keys.length - 1; k++) {
+                var a = keys[k], b = keys[k + 1];
+                if (b <= a) continue;
+                var t1 = 0, t2 = 0, v1 = null, v2 = null;
+                try {
+                    t1 = prop.keyTime(a); t2 = prop.keyTime(b);
+                    v1 = prop.keyValue(a); v2 = prop.keyValue(b);
+                } catch (eRead) { continue; }
+                var d1 = (v1 instanceof Array) ? v1 : [v1];
+                var d2 = (v2 instanceof Array) ? v2 : [v2];
+                if (d1.length !== d2.length || d1.length === 0) continue;
+                segments.push({ startTime: t1, endTime: t2, startValue: d1, endValue: d2 });
             }
         }
-        if (affectedSegments < 1) return "Error: No editable keyframe segments found.";
-        return "Applied easing to " + affectedSegments + " keyframe segment(s).";
+    }
+    var fd = 0;
+    try { fd = comp.frameDuration; } catch (eF) {}
+    return ttJsonStringify({ segments: segments, frameDuration: fd, count: segments.length });
+}
+
+function applyEasingPlan(segmentsJson, planJson) {
+    var comp = getActiveComp();
+    if (!comp) return "Error: Open a comp first.";
+    var segments = null, plan = null;
+    try {
+        segments = ttJsonParse(segmentsJson);
+        plan = ttJsonParse(planJson);
+    } catch (eP) { return "Error: Invalid easing data."; }
+    if (!segments || !plan || !plan.eases || plan.eases.length !== segments.length) {
+        return "Error: The keyframe selection changed. Run the easing tool again.";
+    }
+    var sel = comp.selectedLayers;
+    if (!sel || sel.length === 0) return "Error: Select layer(s) with keyframes.";
+    var outInf = Number(plan.shape && plan.shape.outInfluence);
+    var inInf = Number(plan.shape && plan.shape.inInfluence);
+    if (!(outInf > 0)) outInf = 33.33;
+    if (!(inInf > 0)) inInf = 33.33;
+    outInf = Math.max(0.1, Math.min(100, outInf));
+    inInf = Math.max(0.1, Math.min(100, inInf));
+
+    app.beginUndoGroup("Apply Easing To Keyframes");
+    try {
+        var index = 0, affected = 0;
+        for (var i = 0; i < sel.length; i++) {
+            var props = [];
+            try { collectKeyedProperties(sel[i], props); } catch (eCol) {}
+            for (var p = 0; p < props.length; p++) {
+                var prop = props[p];
+                if (!prop || prop.numKeys < 2) continue;
+                var keys = null;
+                try {
+                    if (prop.selectedKeys && prop.selectedKeys.length > 0) keys = prop.selectedKeys;
+                } catch (eSelKeys) {}
+                if (!keys) {
+                    keys = [];
+                    for (var kk = 1; kk <= prop.numKeys; kk++) keys.push(kk);
+                }
+                if (keys.length < 2) continue;
+                for (var k = 0; k < keys.length - 1; k++) {
+                    var a = keys[k], b = keys[k + 1];
+                    if (b <= a) continue;
+                    if (index >= plan.eases.length) break;
+                    var ease = plan.eases[index];
+                    index++;
+                    if (!ease || !(ease.outSpeeds instanceof Array) || !(ease.inSpeeds instanceof Array)) continue;
+                    if (ease.outSpeeds.length !== ease.inSpeeds.length || ease.outSpeeds.length === 0) continue;
+                    var zero = [];
+                    for (var z = 0; z < ease.outSpeeds.length; z++) zero.push(0);
+                    var neutral = buildEaseArrayFromSpeeds(zero, 33.33);
+                    var outEase = buildEaseArrayFromSpeeds(ease.outSpeeds, outInf);
+                    var inEase = buildEaseArrayFromSpeeds(ease.inSpeeds, inInf);
+                    try {
+                        prop.setInterpolationTypeAtKey(a, KeyframeInterpolationType.BEZIER, KeyframeInterpolationType.BEZIER);
+                        prop.setTemporalContinuousAtKey(a, false);
+                        prop.setTemporalAutoBezierAtKey(a, false);
+                        prop.setTemporalEaseAtKey(a, neutral, outEase);
+                        prop.setInterpolationTypeAtKey(b, KeyframeInterpolationType.BEZIER, KeyframeInterpolationType.BEZIER);
+                        prop.setTemporalContinuousAtKey(b, false);
+                        prop.setTemporalAutoBezierAtKey(b, false);
+                        prop.setTemporalEaseAtKey(b, inEase, neutral);
+                        affected++;
+                    } catch (eSet) {}
+                }
+            }
+        }
+        if (index !== segments.length) return "Error: The keyframe selection changed. Run the easing tool again.";
+        if (affected < 1) return "Error: No editable keyframe segments found.";
+        return "Applied easing to " + affected + " keyframe segment(s).";
     } catch (err) {
         return "Error: " + err.toString();
     } finally {
         app.endUndoGroup();
     }
-}
-
-function applyEasingToProperty(prop, cp1x, cp1y, cp2x, cp2y, outInfluence, inInfluence, startSlope, endSlope, comp) {
-    if (!prop || prop.propertyType !== PropertyType.PROPERTY || prop.numKeys < 2) return 0;
-    var keys = (prop.selectedKeys && prop.selectedKeys.length > 0) ? prop.selectedKeys : null;
-    if (!keys) {
-        keys = [];
-        for (var kk = 1; kk <= prop.numKeys; kk++) keys.push(kk);
-    }
-    if (keys.length < 2) return 0;
-    var affected = 0;
-    for (var k = 0; k < keys.length - 1; k++) {
-        var startKeyIndex = keys[k], endKeyIndex = keys[k + 1];
-        if (endKeyIndex <= startKeyIndex) continue;
-        var dim = 1, startTime = 0, endTime = 0, startValue = 0, endValue = 0;
-        try {
-            var startKv = prop.keyValue(startKeyIndex);
-            var endKv = prop.keyValue(endKeyIndex);
-            if (startKv instanceof Array) dim = startKv.length;
-            startTime = prop.keyTime(startKeyIndex);
-            endTime = prop.keyTime(endKeyIndex);
-            startValue = startKv;
-            endValue = endKv;
-        } catch (eRead) { continue; }
-        var segmentDuration = Math.max(endTime - startTime, comp.frameDuration);
-        var startValues = toValueArray(startValue, dim);
-        var endValues = toValueArray(endValue, dim);
-        var outSpeeds = [], inSpeeds = [];
-        for (var d = 0; d < dim; d++) {
-            var baseSpeed = (endValues[d] - startValues[d]) / segmentDuration;
-            outSpeeds.push(baseSpeed * startSlope);
-            inSpeeds.push(baseSpeed * endSlope);
-        }
-        // Idempotent: every ease is computed from the segment's own values and
-        // the requested curve, never from the ease already on the key, so running
-        // the tool twice produces exactly the same curve.
-        var zeroSpeeds = [];
-        for (var z = 0; z < dim; z++) zeroSpeeds.push(0);
-        var neutralEase = buildEaseArrayFromSpeeds(zeroSpeeds, 33.33);
-        var startOutEase = buildEaseArrayFromSpeeds(outSpeeds, outInfluence);
-        var endInEase = buildEaseArrayFromSpeeds(inSpeeds, inInfluence);
-        try {
-            prop.setInterpolationTypeAtKey(startKeyIndex, KeyframeInterpolationType.BEZIER, KeyframeInterpolationType.BEZIER);
-            prop.setTemporalContinuousAtKey(startKeyIndex, false);
-            prop.setTemporalAutoBezierAtKey(startKeyIndex, false);
-            prop.setTemporalEaseAtKey(startKeyIndex, neutralEase, startOutEase);
-            prop.setInterpolationTypeAtKey(endKeyIndex, KeyframeInterpolationType.BEZIER, KeyframeInterpolationType.BEZIER);
-            prop.setTemporalContinuousAtKey(endKeyIndex, false);
-            prop.setTemporalAutoBezierAtKey(endKeyIndex, false);
-            prop.setTemporalEaseAtKey(endKeyIndex, endInEase, neutralEase);
-            affected++;
-        } catch (eSet) {}
-    }
-    return affected;
 }
 
 // Read the current ease curve of the first selected keyframe pair (or first two keys of first animated prop).
@@ -1755,7 +2007,7 @@ function readEasingFromAE() {
     var cp1x = outInf / 100;
     var cp2x = 1 - inInf / 100;
     function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
-    return JSON.stringify({
+    return ttJsonStringify({
         propertyName: prop.name,
         segmentStart: t1.toFixed(2),
         segmentEnd: t2.toFixed(2),
@@ -1782,33 +2034,6 @@ function removeCaptionLayers(comp) {
         } catch (e) {}
     }
     return removed;
-}
-
-// Word-boundary wrapping. A word longer than the limit is never split; captions
-// with too many lines are compacted into the allowed number of lines.
-function wrapCaptionText(text, maxChars, maxLines) {
-    var limit = parseInt(maxChars, 10);
-    var maxL = parseInt(maxLines, 10);
-    var clean = String(text == null ? "" : text).replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim();
-    if (!limit || limit < 8 || !maxL || maxL < 1) return { text: clean, repaired: false };
-    var words = clean.split(" ");
-    var out = [], cur = "";
-    for (var i = 0; i < words.length; i++) {
-        var w = words[i];
-        if (!w) continue;
-        if (!cur) cur = w;
-        else if ((cur + " " + w).length <= limit) cur += " " + w;
-        else { out.push(cur); cur = w; }
-    }
-    if (cur) out.push(cur);
-    var repaired = false;
-    if (out.length > maxL) {
-        repaired = true;
-        var compact = out.slice(0, maxL - 1);
-        compact.push(out.slice(maxL - 1).join(" "));
-        out = compact;
-    }
-    return { text: out.join("\n"), repaired: repaired };
 }
 
 function hexToRgb01(hex, fallback) {
@@ -1888,44 +2113,40 @@ function applyCaptionStyleToLayer(comp, txtLayer, style, ordinal) {
     if (style.glow) ensureLayerEffect(txtLayer, ["ADBE Glo2", "ADBE Glow"]);
 }
 
-// captionLinesJson: [["0.0","Hello"],["2.5","World"], ...] ; each becomes a text layer.
-// Re-applying replaces the caption layers this tool created earlier.
-function applyCaptions(captionLinesJson, durationSec, fontSize, styleJson) {
+// The plan already contains wrapped text and non-overlapping in/out times.
+function applyCaptionPlan(captionsJson, styleJson) {
     var comp = getActiveComp();
     if (!comp) return "Error: Open a comp first.";
-    var lines;
-    try { lines = JSON.parse(captionLinesJson); } catch (eJ) { return "Error: Invalid caption data."; }
-    if (!lines || lines.length === 0) return "Error: No captions to apply.";
-    var dur = Math.max(0.5, parseFloat(durationSec) || 3);
-    var fs = Math.max(8, parseFloat(fontSize) || 60);
-    var style = {};
-    try { style = styleJson ? JSON.parse(styleJson) : {}; } catch (eS) { style = {}; }
-    if (!(parseFloat(style.size) > 0)) style.size = fs;
+    var captions = null, style = {};
+    try { captions = ttJsonParse(captionsJson); } catch (eC) { return "Error: Invalid caption data."; }
+    try { style = styleJson ? ttJsonParse(styleJson) : {}; } catch (eS) { style = {}; }
+    if (!captions || captions.length === 0) return "Error: No captions to apply.";
     app.beginUndoGroup("Apply Captions");
     try {
-        // Replace, never stack: previous caption layers and their boxes go first.
         var removed = removeCaptionLayers(comp);
-        var created = 0, repaired = 0;
-        for (var i = 0; i < lines.length; i++) {
-            var line = lines[i];
-            var startT = parseFloat(line[0]);
-            if (isNaN(startT)) startT = 0;
-            var text = String(line[1] || "");
+        var created = 0, compacted = 0;
+        for (var i = 0; i < captions.length; i++) {
+            var caption = captions[i];
+            var text = String(caption.text || "");
             if (!text) continue;
-            var wrapped = wrapCaptionText(text, style.maxChars, style.maxLines);
-            if (wrapped.repaired) repaired++;
-            var txtLayer = comp.layers.addText(wrapped.text.replace(/\n/g, "\r"));
-            txtLayer.name = "Caption " + (i + 1) + " - " + text.substring(0, 24);
+            var start = Number(caption.start);
+            if (!isFinite(start)) start = 0;
+            var end = Number(caption.end);
+            if (!isFinite(end) || end <= start) end = start + 1;
+            var txtLayer = comp.layers.addText(text.replace(/\n/g, "\r"));
+            var source = String(caption.source || text).replace(/[\r\n]+/g, " ");
+            txtLayer.name = "Caption " + (i + 1) + " - " + source.substring(0, 24);
             try {
-                txtLayer.inPoint = startT;
-                txtLayer.outPoint = Math.min(comp.duration, startT + dur);
+                txtLayer.inPoint = Math.max(0, start);
+                txtLayer.outPoint = Math.min(comp.duration, end);
             } catch (eT) {}
             applyCaptionStyleToLayer(comp, txtLayer, style, i);
+            if (caption.compacted) compacted++;
             created++;
         }
         if (created < 1) return "Error: No valid caption lines found.";
         return "Applied " + created + " caption(s)." + (removed > 0 ? " Replaced " + removed + " existing." : "") +
-            (repaired > 0 ? " " + repaired + " caption(s) exceeded the line limit and were compacted." : "");
+            (compacted > 0 ? " " + compacted + " caption(s) exceeded the line limit and were compacted." : "");
     } catch (err) {
         return "Error: " + err.toString();
     } finally {
@@ -1938,7 +2159,8 @@ function applyCaptionStyle(styleJson) {
     var comp = getActiveComp();
     if (!comp) return "Error: Open a comp first.";
     var style = {};
-    try { style = styleJson ? JSON.parse(styleJson) : {}; } catch (eS) { return "Error: Invalid style data."; }
+    // ES3 runtime: use the same safe parser as every other new applicator.
+    try { style = styleJson ? ttJsonParse(styleJson) : {}; } catch (eS) { return "Error: Invalid style data."; }
     app.beginUndoGroup("Apply Caption Style");
     try {
         var updated = 0;
@@ -1956,90 +2178,6 @@ function applyCaptionStyle(styleJson) {
     } finally {
         app.endUndoGroup();
     }
-}
-
-// Silence-based auto timing (no transcription, no network). Uses the amplitude
-// keyframes and the minimum silence gap / minimum block length controls.
-function planCaptionTimings(textLinesJson, minGapSec, minBlockSec, durationSec, audioIndex) {
-    var comp = getActiveComp();
-    if (!comp) return "Error: Open a comp first.";
-    var lines;
-    try { lines = JSON.parse(textLinesJson); } catch (eJ) { return "Error: Invalid caption text data."; }
-    if (!lines || lines.length === 0) return "Error: No caption lines to time.";
-    var minGap = Math.max(0.05, parseFloat(minGapSec) || 0.3);
-    var minBlock = Math.max(0.1, parseFloat(minBlockSec) || 0.8);
-    var maxDur = Math.max(0.5, parseFloat(durationSec) || 3);
-    var d = findAmplitudeSlider(comp, audioIndex);
-    if (!d.ok) {
-        if (d.stage === "layer") return "Error: No Audio Amplitude layer. Open the Beats tab and run Generate Audio Amplitude Layer first.";
-        return "Error: No usable amplitude keyframes on " + (d.layer || "the Audio Amplitude layer") + ". Open the Beats tab and check the amplitude layer. " + (d.detail || "");
-    }
-    var slider = d.slider;
-    var samples = [];
-    var maxV = -9999, minV = 9999;
-    for (var k = 1; k <= slider.numKeys; k++) {
-        var t = 0, v = 0;
-        try { t = slider.keyTime(k); v = slider.keyValue(k); } catch (eK) { continue; }
-        samples.push({ t: t, v: v });
-        if (v > maxV) maxV = v;
-        if (v < minV) minV = v;
-    }
-    if (samples.length < 4) return "Error: Not enough amplitude keyframes to analyze (" + samples.length + ").";
-    var range = maxV - minV;
-    if (range <= 0) return "Error: Amplitude data has no variation, so speech blocks cannot be separated.";
-    var step = samples.length > 1 ? (samples[1].t - samples[0].t) : comp.frameDuration;
-    if (!(step > 0)) step = comp.frameDuration;
-    var threshold = minV + range * 0.10;
-
-    var blocks = [];
-    var runStart = -1, lastAbove = 0;
-    var i = 0;
-    while (i < samples.length) {
-        if (samples[i].v >= threshold) {
-            if (runStart < 0) runStart = samples[i].t;
-            lastAbove = samples[i].t;
-            i++;
-            continue;
-        }
-        var j = i;
-        while (j < samples.length && samples[j].v < threshold) j++;
-        var silenceStart = samples[i].t;
-        var silenceEnd = (j < samples.length) ? samples[j].t : samples[samples.length - 1].t + step;
-        if (runStart >= 0 && (silenceEnd - silenceStart) >= minGap) {
-            blocks.push({ start: runStart, end: lastAbove + step });
-            runStart = -1;
-        }
-        i = j;
-    }
-    if (runStart >= 0) blocks.push({ start: runStart, end: lastAbove + step });
-    if (blocks.length === 0) return "Error: No speech blocks found at this minimum silence gap (" + minGap + "s). Lower the gap and try again.";
-
-    var kept = [];
-    for (var b = 0; b < blocks.length; b++) {
-        var start = Math.max(0, blocks[b].start);
-        var end = Math.min(comp.duration, blocks[b].end);
-        if (end - start < minBlock) continue;
-        if (end - start > maxDur) end = start + maxDur;
-        if (b + 1 < blocks.length) end = Math.min(end, Math.max(start + step, blocks[b + 1].start));
-        kept.push([Math.round(start * 1000) / 1000, end]);
-    }
-    if (kept.length === 0) return "Error: Every detected block is shorter than the minimum block length (" + minBlock + "s).";
-
-    var timings = [];
-    var used = Math.min(lines.length, kept.length);
-    for (var c = 0; c < used; c++) {
-        timings.push([kept[c][0], String(lines[c])]);
-    }
-    return JSON.stringify({
-        ok: true,
-        timings: timings,
-        blocks: kept.length,
-        used: used,
-        amplitudeLayer: d.layer,
-        amplitudeMatched: d.matched,
-        detail: "Used \"" + d.layer + "\" (" + samples.length + " amplitude keys)." +
-            (used < lines.length ? " " + (lines.length - used) + " caption(s) have no speech block and will not be used." : "")
-    });
 }
 
 function removeCaptions() {
@@ -2071,10 +2209,12 @@ function selfTest() {
         "getCompStats", "createAdjustmentLayers", "createNullObjects",
         "stretchSelectedLayersKeyframesToLayer", "trimSelectedLayersToKeyframes",
         "autoPreCompose", "unprecomposeSelected", "precomposeEachSelected", "mergeSelectedLayers",
-        "applyPresetPathToSelectedLayers", "applyTwixtorClips", "alignClipsToBeats", "splitLayersAtMarkers",
-        "applyEasingToKeyframes", "readEasingFromAE",
-        "applyCaptions", "applyCaptionStyle", "removeCaptions", "planCaptionTimings",
-        "listAudioLayers", "generateBeatMarkers", "clearToolMarkers", "removeAmpLayers",
+        "applyPresetPathToSelectedLayers", "alignClipsToBeats",
+        "readTwixtorShots", "applyTwixtorPlan", "readSplitInputs", "applySplitPlan",
+        "readEasingSegments", "applyEasingPlan", "readEasingFromAE",
+        "readCompTiming", "readAmplitudeSeries", "applyBeatMarkers",
+        "applyCaptionPlan", "applyCaptionStyle", "removeCaptions",
+        "listAudioLayers", "clearToolMarkers", "removeAmpLayers",
         "generateAudioAmplitudeLayer", "centerTextLayers", "fitTextLayersToTitleSafe", "copyTextStyle",
         "selfTest", "ping"
     ];
@@ -2108,5 +2248,5 @@ function selfTest() {
         report.host.functions.push({ name: name, present: present });
         if (!present) { report.host.missing.push(name); report.ok = false; }
     }
-    return JSON.stringify(report);
+    return ttJsonStringify(report);
 }

@@ -1,0 +1,24 @@
+[package]
+name = "tony-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Native planning engine for the Tony's Tools After Effects CEP panel"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# Node-API level 1 is the only level available in CEP 9 (Node 8.6.0, AE 2020).
+# napi-rs defaults to napi4, so defaults must be disabled explicitly: a napi4
+# binary aborts at load time on Node 8.6 with "Module did not self-register".
+napi = { version = "3", default-features = false, features = ["napi1", "dyn-symbols"] }
+napi-derive = "3"
+
+[build-dependencies]
+napi-build = "2"
+cc = "1"
+
+[dev-dependencies]

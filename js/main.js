@@ -5,10 +5,14 @@
 (function () {
     "use strict";
 
-    var PANEL_VERSION = "1.1.0";
+    var PANEL_VERSION = "1.2.0";
     var HOST_CALL_TIMEOUT_MS = 20000;
 
     var cs = new CSInterface();
+
+    // Load the Rust engine once; detectHost reports a missing/mismatched
+    // binary instead of letting Rust-backed buttons fail silently.
+    TonyCore.load();
     var busy = false;
     var hostState = { inHost: false, appName: "", appVersion: "", pinged: false };
 
@@ -46,12 +50,115 @@
         });
     }
 
+    // ---------------- multi-step flows ----------------
+    // A flow holds one busy lock and one timeout across ExtendScript read ->
+    // Rust plan -> ExtendScript apply. A per-call guard would leave a window
+    // between steps where a second click could interleave a different plan.
+    var FLOW_TIMEOUT_MS = 20000;
+
+    function requireCore() {
+        var core = TonyCore.get();
+        if (!core) {
+            toast("Native core missing", "error", TonyCore.error() || "The native core is unavailable.");
+        }
+        return core;
+    }
+
+    function parseHostJson(text, what) {
+        try { return JSON.parse(text); } catch (e) {
+            toast(what + " failed", "error", "The host returned malformed data.");
+            return null;
+        }
+    }
+
+    function coreInfo() {
+        var core = TonyCore.get();
+        if (!core) return "Native core: MISSING - " + TonyCore.error();
+        try {
+            var d = core.diagnostics();
+            return "Native core: v" + d.coreVersion + " (" + d.buildProfile + ", N-API " + d.napiLevel + ")";
+        } catch (e) {
+            return "Native core: loaded, diagnostics failed (" + e + ")";
+        }
+    }
+
+    function beginFlow(label) {
+        if (busy) {
+            toast("Still working", "warn", "Wait for the current After Effects operation to finish.");
+            return null;
+        }
+        busy = true;
+        document.body.classList.add("host-busy");
+        var finished = false;
+        // One hard 20 s fallback per flow. A longer per-tool value would leave
+        // the panel locked (or unlocked late) beyond the documented limit.
+        var limit = FLOW_TIMEOUT_MS;
+        var timer = setTimeout(function () {
+            if (finished) return;
+            finish();
+            toast(label + " timed out", "error",
+                "No answer after " + Math.round(limit / 1000) + "s. Reload Script and try again.");
+        }, limit);
+
+        function finish() {
+            if (finished) return false;
+            finished = true;
+            clearTimeout(timer);
+            busy = false;
+            document.body.classList.remove("host-busy");
+            return true;
+        }
+
+        var flow = {
+            host: function (script, cb) {
+                cs.evalScript(script, function (result) {
+                    if (finished) return;
+                    var r = (result || "").trim();
+                    if (r === CSInterface.EVAL_SCRIPT_ERROR) {
+                        flow.fail("ExtendScript could not run the script. Reload Script and check the comp.");
+                        return;
+                    }
+                    if (isErr(r)) {
+                        flow.fail(String(r).replace(/^error[:\s]+/i, ""));
+                        return;
+                    }
+                    try { cb(r); } catch (e) { flow.fail(String(e && e.message ? e.message : e)); }
+                });
+            },
+            core: function (promise, cb) {
+                if (finished) return;
+                if (!promise || typeof promise.then !== "function") {
+                    flow.fail("The native core did not return a promise.");
+                    return;
+                }
+                promise.then(function (value) {
+                    if (finished) return;
+                    try { cb(value); } catch (e) { flow.fail(String(e && e.message ? e.message : e)); }
+                }, function (error) {
+                    flow.fail(String(error && error.message ? error.message : error));
+                });
+            },
+            fail: function (message) {
+                if (!finish()) return;
+                toast(label + " failed", "error", String(message));
+            },
+            done: function (message) {
+                if (!finish()) return;
+                if (message) toast(label, "success", String(message));
+            },
+            finished: function () { return finished; }
+        };
+        return flow;
+    }
+
     function isErr(r) { return /^error[:\s]/i.test((r || "").trim()); }
 
-    // Build a safe double-quoted JS string literal for evalScript.
+    // Build a double-quoted ES3 literal for evalScript. The Rust encoder also
+    // escapes U+2028/U+2029 and all non-ASCII (including surrogate pairs);
+    // CEP 9's ExtendScript engine treats a raw line separator as a newline and
+    // would otherwise throw "Unterminated string constant".
     function jsString(s) {
-        return '"' + String(s).replace(/\\/g, "\\\\").replace(/"/g, '\\"')
-            .replace(/\r/g, "\\r").replace(/\n/g, "\\n") + '"';
+        return TonyCore.quote(String(s));
     }
 
     // Host connection: CSInterface.getHostEnvironment plus a ping() round trip.
@@ -91,6 +198,10 @@
             if (ok) {
                 $id("status-text").textContent = env ? "AE " + hostState.appVersion + " // ONLINE" : "AE // ONLINE";
                 $id("host-info").textContent = "Host: " + (hostState.appName || "unknown") + " " + (hostState.appVersion || "") + " (ping ok)";
+                if (!TonyCore.available()) {
+                    setHostBanner(true, "Native core unavailable: " + TonyCore.error());
+                    $id("status-text").textContent = env ? "AE " + hostState.appVersion + " // CORE MISSING" : "CORE MISSING";
+                }
             } else {
                 $id("status-text").textContent = env ? "AE " + hostState.appVersion + " // SCRIPT ERROR" : "HOST // OFFLINE";
                 $id("host-info").textContent = "Host: " + (hostState.appName || "unknown") + " " + (hostState.appVersion || "") + " (ping failed)";
@@ -240,101 +351,46 @@
         }
     } catch (e) {}
 
-    // ---------------- cache dialog (Adobe Media Cache only, via CEP Node) ----------------
-    // Reads a directory in a way that works on CEP 9 (Node 8.6, no withFileTypes).
-    function readDirEntries(fs, path, dir) {
-        var out = [];
-        var entries = null;
-        try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) { entries = null; }
-        if (entries && entries.length && typeof entries[0].isDirectory === "function") {
-            for (var i = 0; i < entries.length; i++) {
-                out.push({ name: entries[i].name, isDir: entries[i].isDirectory(), isFile: entries[i].isFile() });
-            }
-            return out;
-        }
-        var names = [];
-        try { names = fs.readdirSync(dir); } catch (e2) { return out; }
-        for (var n = 0; n < names.length; n++) {
-            var full = path.join(dir, names[n]);
-            try {
-                var st = fs.statSync(full);
-                out.push({ name: names[n], isDir: st.isDirectory(), isFile: st.isFile() });
-            } catch (e3) { /* skip entries we cannot stat */ }
-        }
-        return out;
-    }
+    // ---------------- cache dialog (Adobe Media Cache, Rust scan) ----------------
+    var cacheState = { report: null };
 
-    function getNode() {
-        var req = window.require || (window.cep_node && window.cep_node.require);
-        if (!req) return null;
-        try { return { fs: req("fs"), path: req("path"), os: req("os") }; } catch (e) { return null; }
-    }
-
-    var cacheState = { roots: [], items: [], bytes: 0 };
-
-    function mediaCacheRoots(path, os) {
-        var appData = "";
-        try { appData = process.env.APPDATA || ""; } catch (eEnv) {}
-        if (!appData) { try { appData = path.join(os.homedir(), "AppData", "Roaming"); } catch (eHome) { appData = ""; } }
-        if (!appData) return [];
-        return [
-            path.join(appData, "Adobe", "Common", "Media Cache"),
-            path.join(appData, "Adobe", "Common", "Media Cache Files")
-        ];
+    function cacheSize(bytes) {
+        return (Number(bytes || 0) / 1048576).toFixed(1) + " MB";
     }
 
     function scanMediaCache() {
-        cacheState = { roots: [], items: [], bytes: 0 };
-        var node = getNode();
         var list = $id("cache-list");
-        if (!node) {
-            list.className = "status-box warn";
-            list.textContent = "Node is not available in CEP, so the Media Cache cannot be scanned.";
+        cacheState.report = null;
+        var core = requireCore();
+        if (!core) {
+            list.className = "status-box error";
+            list.textContent = TonyCore.error();
             return;
         }
-        var fs = node.fs, path = node.path;
-        cacheState.roots = mediaCacheRoots(path, node.os);
-        function walk(dir, depth, items) {
-            if (depth > 3) return;
-            var entries = readDirEntries(fs, path, dir);
-            for (var i = 0; i < entries.length; i++) {
-                var full = path.join(dir, entries[i].name);
-                if (entries[i].isDir) items.push({ path: full, isDir: true });
-                else if (entries[i].isFile) items.push({ path: full, isDir: false });
-                if (entries[i].isDir) walk(full, depth + 1, items);
-            }
-        }
-        var foundRoots = 0;
-        for (var r = 0; r < cacheState.roots.length; r++) {
-            if (!fs.existsSync(cacheState.roots[r])) continue;
-            foundRoots++;
-            walk(cacheState.roots[r], 0, cacheState.items);
-        }
-        if (!foundRoots) {
-            list.className = "status-box warn";
-            list.textContent = "No Adobe Media Cache folders found under %APPDATA%\\Adobe\\Common.";
-            return;
-        }
-        for (var i2 = 0; i2 < cacheState.items.length; i2++) {
-            try { cacheState.bytes += fs.statSync(cacheState.items[i2].path).size; } catch (eS) {}
-        }
-        renderCacheList();
-    }
-
-    function renderCacheList() {
-        var list = $id("cache-list");
-        if (!cacheState.items.length) {
-            list.className = "status-box info";
-            list.textContent = "Adobe's Media Cache folders are empty - nothing to clear.";
-            return;
-        }
-        var names = [];
-        for (var i = 0; i < cacheState.items.length && i < 6; i++) {
-            names.push(cacheState.items[i].path.replace(/^.*[\\/]/, ""));
-        }
+        var flow = beginFlow("Cache scan");
+        if (!flow) return;
         list.className = "status-box info";
-        list.innerHTML = "<b>" + cacheState.items.length + " item(s), " + (cacheState.bytes / 1048576).toFixed(1) + " MB</b><br/>" +
-            escapeHtml(names.join(", ")) + (cacheState.items.length > names.length ? ", ..." : "");
+        list.textContent = "Scanning Adobe Media Cache...";
+        flow.core(core.cleanMediaCache(true), function (report) {
+            cacheState.report = report;
+            var roots = report.roots || [];
+            if (!roots.length) {
+                list.className = "status-box warn";
+                list.textContent = "No Adobe Media Cache folders found under %APPDATA%\\Adobe\\Common.";
+                flow.done();
+                return;
+            }
+            if (!report.foundFiles) {
+                list.className = "status-box info";
+                list.textContent = "Adobe's Media Cache folders are empty - nothing to clear.";
+                flow.done();
+                return;
+            }
+            list.className = "status-box info";
+            list.innerHTML = "<b>" + report.foundFiles + " file(s), " + cacheSize(report.foundBytes) + "</b><br/>" +
+                escapeHtml(roots.join(", "));
+            flow.done();
+        });
     }
 
     $id("btn-cache").addEventListener("click", function () {
@@ -343,31 +399,29 @@
     });
     $id("btn-close-cache").addEventListener("click", function () { $id("dlg-cache").classList.add("hidden"); });
     $id("btn-do-clear-cache").addEventListener("click", function () {
-        var node = getNode();
-        if (!node) { toast("Node not available", "error", "Enable Node in the CEP manifest to clear the disk cache."); return; }
-        var fs = node.fs;
-        // Deepest paths first so directories empty out before they are removed.
-        var items = cacheState.items.slice(0).sort(function (a, b) { return b.path.length - a.path.length; });
-        var removed = 0, skipped = 0, freed = 0;
-        for (var i = 0; i < items.length; i++) {
-            try {
-                var st = fs.statSync(items[i].path);
-                if (st.isDirectory()) {
-                    fs.rmdirSync(items[i].path);
-                } else {
-                    fs.unlinkSync(items[i].path);
-                    freed += st.size;
-                }
-                removed++;
-            } catch (e) {
-                // locked or still in use: leave it alone
-                skipped++;
-            }
+        var core = requireCore();
+        if (!core) return;
+        if (!cacheState.report || !cacheState.report.foundFiles) {
+            toast("Media Cache", "info", "Scan the cache first - nothing was deleted.");
+            return;
         }
-        $id("dlg-cache").classList.add("hidden");
-        scanMediaCache();
-        if (removed > 0) toast("Media Cache cleared", "success", "Removed " + removed + " item(s), freed " + (freed / 1048576).toFixed(1) + " MB." + (skipped ? " Skipped " + skipped + " locked item(s)." : ""));
-        else toast(skipped ? "Media Cache busy" : "Media Cache empty", "info", skipped ? skipped + " item(s) are locked by another process. Close After Effects and try again." : "Nothing to clear.");
+        var flow = beginFlow("Clear Media Cache");
+        if (!flow) return;
+        flow.core(core.cleanMediaCache(false), function (report) {
+            $id("dlg-cache").classList.add("hidden");
+            cacheState.report = report;
+            var msg = "Removed " + report.deletedFiles + " file(s), freed " + cacheSize(report.deletedBytes) + ".";
+            if (report.skippedFiles) {
+                msg += " Skipped " + report.skippedFiles + " locked file(s) (" + cacheSize(report.skippedBytes) + ").";
+            }
+            if (report.deletedFiles) {
+                flow.done(msg);
+            } else {
+                flow.fail(report.skippedFiles
+                    ? "All " + report.skippedFiles + " file(s) are locked by another process. Close After Effects and try again."
+                    : "Nothing to clear.");
+            }
+        });
     });
 
     // Host state first, so the status bar and banner are real before any call.
@@ -633,49 +687,40 @@
     }
 
     function loadPresets(folderOverride, quiet) {
-        var node = getNode();
-        if (!node) {
-            $id("preset-list").innerHTML = '<div class="empty-note">Node not available - set the folder path from the host</div>';
+        var core = requireCore();
+        if (!core) {
+            $id("preset-list").innerHTML = '<div class="empty-note">Native core unavailable - presets are scanned by Rust.</div>';
             return;
         }
-        var fs = node.fs, path = node.path;
         var folder = (folderOverride || "").trim() || "";
-        if (!folder) {
-            var candidates = presetCandidateFolders(path, node.os);
-            for (var i = 0; i < candidates.length; i++) {
-                try { if (fs.existsSync(candidates[i])) { folder = candidates[i]; break; } } catch (e) {}
-            }
+        if (folder) {
+            try { localStorage.setItem("aelt_preset_folder", folder); } catch (e) {}
         }
-        if (!folder || !fs.existsSync(folder)) {
+        var flow = beginFlow("Preset scan");
+        if (!flow) return;
+        var promise = folder ? core.scanPresetsAt([folder]) : core.scanPresets();
+        flow.core(promise, function (scan) {
             presets = [];
-            renderPresets();
-            if (!quiet) toast("No preset folder found", "info", "Use the folder button to choose your AE User Presets folder.");
-            return;
-        }
-        try { localStorage.setItem("aelt_preset_folder", folder); } catch (e) {}
-        var found = [];
-        function walk(dir, cat, depth) {
-            if (depth > 6) return;
-            var entries = readDirEntries(fs, path, dir);
+            var entries = scan.presets || [];
             for (var i = 0; i < entries.length; i++) {
-                var full = path.join(dir, entries[i].name);
-                if (entries[i].isDir) {
-                    walk(full, entries[i].name || cat, depth + 1);
-                } else if (entries[i].isFile && /\.ffx$/i.test(entries[i].name)) {
-                    found.push({
-                        id: full,
-                        name: path.basename(entries[i].name, ".ffx"),
-                        category: cat,
-                        fullPath: full
-                    });
-                }
+                presets.push({
+                    id: entries[i].path,
+                    name: entries[i].name,
+                    category: entries[i].category || "User",
+                    fullPath: entries[i].path
+                });
             }
-        }
-        walk(folder, "User", 0);
-        found.sort(function (a, b) { return a.name.localeCompare(b.name); });
-        presets = found;
-        renderPresets();
-        if (!quiet) toast("Presets loaded", "success", "Loaded " + found.length + " preset" + (found.length === 1 ? "" : "s") + ".");
+            renderPresets();
+            if (!quiet) {
+                if (presets.length) {
+                    flow.done("Loaded " + presets.length + " preset" + (presets.length === 1 ? "" : "s") + ".");
+                } else {
+                    flow.fail("No .ffx presets found" + (folder ? " in " + folder : " in the default After Effects folders") + ".");
+                }
+            } else {
+                flow.done();
+            }
+        });
     }
 
     $id("btn-refresh-presets").addEventListener("click", function () {
@@ -727,7 +772,6 @@
         { id: "outline", name: "Bold Outline", style: { font: "Impact", size: 64, fill: "#FFFFFF", strokeOn: true, strokeWidth: 3, strokeColor: "#000000", shadow: false, box: false, yPercent: 85, maxChars: 38, maxLines: 2 } },
         { id: "boxed", name: "Boxed", style: { font: "Arial-BoldMT", size: 52, fill: "#FFFFFF", strokeOn: false, strokeWidth: 0, strokeColor: "#000000", shadow: false, box: true, boxColor: "#000000", boxOpacity: 60, yPercent: 82, maxChars: 40, maxLines: 2 } }
     ];
-    var plannedTimings = [];
 
     // SS, SS.mmm, M:SS and H:MM:SS on the left of the pipe.
     function parseCaptionTime(value) {
@@ -744,31 +788,31 @@
         return null;
     }
 
-    // Rows keep their explicit times. A pipe-less line takes the next free slot,
-    // so generated times never overlap (the old lines.length * 2 did).
+    // Timestamp parsing lives in Rust; the panel keeps only the raw rows so a
+    // line without a timestamp can be slotted by the planner, not by UI state.
     function readCaptionRows() {
-        var raw = $id("caption-input").value;
-        var rows = raw.split(/\r?\n/);
-        var dur = num("caption-duration", 3);
-        var out = [], nextFree = 0;
-        for (var i = 0; i < rows.length; i++) {
-            var row = rows[i].trim();
-            if (!row) continue;
-            var start = null, text = row;
-            var bar = row.indexOf("|");
-            if (bar >= 0) {
-                var time = parseCaptionTime(row.substring(0, bar));
-                if (time !== null) {
-                    start = time;
-                    text = row.substring(bar + 1).trim();
-                }
-            }
-            if (!text) continue;
-            if (start === null) start = nextFree;
-            out.push({ start: start, text: text });
-            nextFree = Math.max(nextFree, start + dur);
+        var core = TonyCore.get();
+        if (!core) return [];
+        var parsed = [];
+        try { parsed = core.parseCaptionText($id("caption-input").value); } catch (e) { return []; }
+        var out = [];
+        for (var i = 0; i < parsed.length; i++) {
+            out.push({
+                start: (typeof parsed[i].start === "number") ? parsed[i].start : null,
+                text: parsed[i].text
+            });
         }
         return out;
+    }
+
+    function captionInputLines(rows) {
+        var lines = [];
+        for (var i = 0; i < rows.length; i++) {
+            var line = { text: rows[i].text };
+            if (rows[i].start !== null && rows[i].start !== undefined) line.start = rows[i].start;
+            lines.push(line);
+        }
+        return lines;
     }
 
     function userCaptionPresets() {
@@ -890,53 +934,96 @@
     });
 
     $id("btn-apply-captions").addEventListener("click", function () {
+        var core = requireCore();
+        if (!core) return;
         var rows = readCaptionRows();
         if (rows.length === 0) { toast("No captions", "error", "Enter caption lines first."); return; }
         var dur = num("caption-duration", 3);
-        var fs = num("caption-fontsize", 60);
-        var lines = [];
-        for (var i = 0; i < rows.length; i++) lines.push([rows[i].start, rows[i].text]);
-        callHost("applyCaptions(" + jsString(JSON.stringify(lines)) + ", " + dur + ", " + fs + ", " +
-            jsString(JSON.stringify(captionStyleFromForm())) + ")", function (r) {
-            if (isErr(r)) toast("Apply captions failed", "error", r); else toast("Captions", "success", r);
-            refreshStats();
+        var style = captionStyleFromForm();
+        var flow = beginFlow("Apply captions");
+        if (!flow) return;
+
+        flow.host("readCompTiming()", function (timingJson) {
+            var timing = parseHostJson(timingJson, "Apply captions");
+            if (!timing) { flow.done(); return; }
+            flow.core(core.planCaptions(
+                captionInputLines(rows),
+                { maxChars: style.maxChars, maxLines: style.maxLines },
+                dur,
+                num("caption-min-gap", 0.3),
+                num("caption-min-block", 0.8),
+                undefined,
+                timing.duration,
+                timing.frameDuration
+            ), function (plan) {
+                if (!plan.captions.length) { flow.fail("No caption could be placed inside the comp."); return; }
+                flow.host("applyCaptionPlan(" + TonyCore.quote(JSON.stringify(plan.captions)) + ", " +
+                    TonyCore.quote(JSON.stringify(style)) + ")", function (msg) {
+                        flow.done(msg + (plan.compacted ? " " + plan.compacted + " caption(s) were compacted." : ""));
+                        refreshStats();
+                    });
+            });
         });
     });
 
     function requestCaptionTimings(apply) {
+        var core = requireCore();
+        if (!core) return;
         var rows = readCaptionRows();
         if (rows.length === 0) { toast("No captions", "error", "Paste one caption per line first."); return; }
-        var lines = [];
-        for (var i = 0; i < rows.length; i++) lines.push(rows[i].text);
         var audioIdx = parseInt($id("sel-audio-layer").value, 10) || 0;
         var gap = num("caption-min-gap", 0.3);
         var block = num("caption-min-block", 0.8);
         var dur = num("caption-duration", 3);
+        var style = captionStyleFromForm();
         var box = $id("caption-timing-preview");
-        callHost("planCaptionTimings(" + jsString(JSON.stringify(lines)) + ", " + gap + ", " + block + ", " + dur + ", " + audioIdx + ")", function (r) {
-            if (isErr(r)) {
-                var msg = String(r).replace(/^error[:\s]+/i, "");
-                box.className = "status-box error";
-                box.textContent = msg;
-                toast("Timing failed", "error", msg);
-                return;
+        var flow = beginFlow("Caption timing");
+        if (!flow) return;
+
+        flow.host("readCompTiming()", function (timingJson) {
+            var timing = parseHostJson(timingJson, "Caption timing");
+            if (!timing) { flow.done(); return; }
+            var lines = captionInputLines(rows);
+            var needsAmp = false;
+            for (var r = 0; r < rows.length; r++) {
+                if (rows[r].start === null || rows[r].start === undefined) { needsAmp = true; break; }
             }
-            var data;
-            try { data = JSON.parse(r); } catch (e) { box.className = "status-box error"; box.textContent = String(r); return; }
-            plannedTimings = data.timings || [];
-            var preview = [];
-            for (var p = 0; p < plannedTimings.length && p < 4; p++) {
-                preview.push(Number(plannedTimings[p][0]).toFixed(2) + "s " + String(plannedTimings[p][1]).substring(0, 28));
-            }
-            box.className = "status-box success";
-            box.textContent = "Preview: " + plannedTimings.length + " caption(s) from " + data.blocks + " block(s). " +
-                preview.join(" / ") + (data.detail ? " - " + data.detail : "");
-            if (apply && plannedTimings.length > 0) {
-                callHost("applyCaptions(" + jsString(JSON.stringify(plannedTimings)) + ", " + dur + ", " +
-                    $id("caption-fontsize").value + ", " + jsString(JSON.stringify(captionStyleFromForm())) + ")", function (r2) {
-                    if (isErr(r2)) toast("Auto-time failed", "error", r2); else toast("Captions timed", "success", r2);
-                    refreshStats();
+            function planTimings(amp) {
+                flow.core(core.planCaptions(
+                    lines,
+                    { maxChars: style.maxChars, maxLines: style.maxLines },
+                    dur,
+                    gap,
+                    block,
+                    amp,
+                    timing.duration,
+                    timing.frameDuration
+                ), function (plan) {
+                    var preview = [];
+                    for (var p = 0; p < plan.captions.length && p < 4; p++) {
+                        preview.push(plan.captions[p].start.toFixed(2) + "s " + plan.captions[p].source.substring(0, 28));
+                    }
+                    box.className = plan.captions.length ? "status-box success" : "status-box warn";
+                    box.textContent = "Preview: " + plan.captions.length + " caption(s) from " + plan.blocks +
+                        " block(s). " + preview.join(" / ") + (plan.detail ? " - " + plan.detail : "");
+                    if (!apply || !plan.captions.length) { flow.done(); return; }
+                    flow.host("applyCaptionPlan(" + TonyCore.quote(JSON.stringify(plan.captions)) + ", " +
+                        TonyCore.quote(JSON.stringify(style)) + ")", function (msg) {
+                            flow.done(msg);
+                            refreshStats();
+                        });
                 });
+            }
+            // Explicit timestamps need no audio at all; only untimed lines ask
+            // the host for an amplitude series.
+            if (needsAmp) {
+                flow.host("readAmplitudeSeries(" + audioIdx + ")", function (ampJson) {
+                    var amp = parseHostJson(ampJson, "Caption timing");
+                    if (!amp) { flow.done(); return; }
+                    planTimings(amp);
+                });
+            } else {
+                planTimings(undefined);
             }
         });
     }
@@ -954,13 +1041,27 @@
 
     // ---------------- twixtor ----------------
     $id("btn-apply-twixtor").addEventListener("click", function () {
+        var core = requireCore();
+        if (!core) return;
         var mode = $id("sel-twixtor-mode").value;
         var speed = num("twixtor-speed", 40);
         var res = $id("sel-twixtor-res").value === "source";
-        callHost('applyTwixtorClips("' + mode + '", ' + speed + ", " + res + ")", function (r) {
-            if (isErr(r)) toast(mode === "anime" ? "Twixtor Clips failed" : "Film Twixtor failed", "error", r);
-            else toast("Twixtor", "success", r);
-            refreshStats();
+        var flow = beginFlow(mode === "anime" ? "Twixtor Clips" : "Film Twixtor");
+        if (!flow) return;
+        flow.host("readTwixtorShots()", function (json) {
+            var data = parseHostJson(json, "Twixtor");
+            if (!data) { flow.done(); return; }
+            flow.core(core.planTwixtor(data.shots, speed), function (plan) {
+                if (!plan.shots.length) {
+                    flow.fail(plan.skipped.length ? "No selected layer had a positive duration." : "No valid flowframe clips selected.");
+                    return;
+                }
+                flow.host("applyTwixtorPlan(" + TonyCore.quote(JSON.stringify(plan)) + ", " +
+                    TonyCore.quote(mode) + ", " + (res ? "true" : "false") + ")", function (msg) {
+                        flow.done(msg);
+                        refreshStats();
+                    });
+            });
         });
     });
     $id("btn-align-beats").addEventListener("click", function () {
@@ -974,12 +1075,24 @@
         });
     });
     $id("btn-split-markers").addEventListener("click", function () {
+        var core = requireCore();
+        if (!core) return;
         var mode = $id("sel-split-mode").value;
         var interval = num("split-interval", 2);
         var toolOnly = $id("chk-split-tool-only").checked;
-        callHost("splitLayersAtMarkers(" + jsString(mode) + ", " + interval + ", " + toolOnly + ")", function (r) {
-            if (isErr(r)) toast("Split failed", "error", r); else toast("Layers split", "success", r);
-            refreshStats();
+        var flow = beginFlow("Split layers");
+        if (!flow) return;
+        flow.host("readSplitInputs(" + TonyCore.quote(mode) + ", " + interval + ", " + (toolOnly ? "true" : "false") + ")", function (json) {
+            var data = parseHostJson(json, "Split");
+            if (!data) { flow.done(); return; }
+            flow.core(core.planSplits(data.layers, data.markers, data.useMarkers ? 0 : interval,
+                data.frameDuration, data.useMarkers), function (plan) {
+                    if (!plan.total) { flow.fail("No splits were made. Check the layer ranges and marker times."); return; }
+                    flow.host("applySplitPlan(" + TonyCore.quote(JSON.stringify(plan)) + ")", function (msg) {
+                        flow.done(msg);
+                        refreshStats();
+                    });
+                });
         });
     });
     $id("btn-time-remap-graph").addEventListener("click", function () {
@@ -1172,14 +1285,25 @@
     });
 
     function easingCall(cp1x, cp1y, cp2x, cp2y) {
-        // convert bezier control points to speed/influence approximation for setTemporalEaseAtKey
-        var outInfluence = Math.round(clamp(cp1x, 0.01, 1) * 100 * 10) / 10;
-        var inInfluence = Math.round(clamp(1 - cp2x, 0.01, 1) * 100 * 10) / 10;
-        var startSlope = Math.round(clamp(cp1y / Math.max(cp1x, 0.01), 0, 3) * 100) / 100;
-        var endSlope = Math.round(clamp((1 - cp2y) / Math.max(1 - cp2x, 0.01), 0, 3) * 100) / 100;
-        callHost("applyEasingToKeyframes(" + cp1x + ", " + cp1y + ", " + cp2x + ", " + cp2y + ", " +
-            outInfluence + ", " + inInfluence + ", " + startSlope + ", " + endSlope + ")", function (r) {
-            if (isErr(r)) toast("Apply to Keyframes failed", "error", r); else toast("Easing applied", "success", r);
+        var core = requireCore();
+        if (!core) return;
+        var curve = "cubic-bezier(" + cp1x + ", " + cp1y + ", " + cp2x + ", " + cp2y + ")";
+        var flow = beginFlow("Apply easing");
+        if (!flow) return;
+        flow.host("readEasingSegments()", function (json) {
+            var data = parseHostJson(json, "Apply easing");
+            if (!data) { flow.done(); return; }
+            if (!data.segments || data.segments.length === 0) {
+                flow.fail("No editable keyframe segments found.");
+                return;
+            }
+            flow.core(core.planEasing(data.segments, curve, data.frameDuration), function (plan) {
+                if (plan.affected < 1) { flow.fail("No editable keyframe segments found."); return; }
+                flow.host("applyEasingPlan(" + TonyCore.quote(JSON.stringify(data.segments)) + ", " +
+                    TonyCore.quote(JSON.stringify(plan)) + ")", function (msg) {
+                        flow.done(msg);
+                    });
+            });
         });
     }
     $id("btn-apply-easing").addEventListener("click", function () {
@@ -1343,6 +1467,8 @@
     });
 
     $id("btn-generate-beats").addEventListener("click", function () {
+        var core = requireCore();
+        if (!core) return;
         var audioIdx = parseInt($id("sel-audio-layer").value, 10) || 0;
         if (!audioIdx) { toast("Select an audio layer", "error", "Pick an audio layer from the dropdown first."); return; }
         var mode = $id("sel-beat-mode").value;
@@ -1357,28 +1483,40 @@
         var prominence = parseInt($id("beat-prominence").value, 10) || 5;
         var everyN = parseInt($id("beat-every").value, 10) || 1;
         var target = $id("sel-marker-target").value;
-        var opts = JSON.stringify({
-            audioIndex: audioIdx, mode: mode, naming: naming, nameValue: nameValue,
-            coloring: coloring, colorValue: colorValue, prominence: prominence, everyN: everyN, target: target
-        });
-        callHost("generateBeatMarkers(" + JSON.stringify(opts) + ")", function (r) {
-            var data = null;
-            try { data = JSON.parse(r); } catch (e) {}
-            if (isErr(r)) {
-                toast("Generate Beat Markers failed", "error", r);
-            } else if (data && data.ok) {
-                var bpm = $id("beat-bpm");
-                bpm.className = "status-box success";
-                bpm.textContent = "BPM: " + (data.bpm > 0 ? data.bpm : "--") + " (" + data.beats + " beat(s) detected, " +
-                    data.placed + " marker(s) on " + (data.target === "layer" ? "the audio layer" : "the comp") + ")";
-                toast("Beat Markers", data.placed > 0 ? "success" : "info", data.message);
-            } else {
-                toast("Beat Markers", "success", r);
-            }
-            refreshAudioLayers();
+        var config = {
+            mode: mode,
+            prominence: prominence,
+            everyNth: everyN,
+            namingMode: naming,
+            colorMode: coloring,
+            existingTimes: []
+        };
+        if (nameValue) config.nameValue = nameValue;
+        if (colorValue) config.colorValue = colorValue;
+
+        var flow = beginFlow("Beat detection");
+        if (!flow) return;
+        flow.host("readAmplitudeSeries(" + audioIdx + ")", function (seriesJson) {
+            var series = parseHostJson(seriesJson, "Beat detection");
+            if (!series) { flow.done(); return; }
+            config.existingTimes = (target === "layer" ? series.existingLayerTimes : series.existingCompTimes) || [];
+            flow.core(core.planBeats(series, config), function (plan) {
+                flow.host("applyBeatMarkers(" + TonyCore.quote(JSON.stringify(plan.markers)) + ", " +
+                    TonyCore.quote(target) + ", " + audioIdx + ")", function (appliedJson) {
+                        var applied = parseHostJson(appliedJson, "Beat markers") || { placed: 0, skipped: 0 };
+                        var bpm = $id("beat-bpm");
+                        bpm.className = plan.markers.length ? "status-box success" : "status-box warn";
+                        bpm.textContent = "BPM: " + (plan.bpm ? plan.bpm : "--") + " (" + plan.beats +
+                            " beat(s) detected, " + applied.placed + " marker(s) on " +
+                            (target === "layer" ? "the audio layer" : "the comp") + ")";
+                        var msg = plan.message;
+                        if (applied.skipped) msg += " Skipped " + applied.skipped + " duplicate(s).";
+                        flow.done(msg);
+                        refreshAudioLayers();
+                    });
+            });
         });
     });
-
     $id("btn-clear-tool-markers").addEventListener("click", function () {
         // pass the current naming settings so markers generated with a custom
         // name or sequential prefix are matched too
@@ -1387,8 +1525,7 @@
         for (var i = 0; i < radios.length; i++) if (radios[i].checked) naming = radios[i].value;
         if (naming === "custom") nameValue = $id("name-custom").value.trim() || "Drop";
         if (naming === "sequential") nameValue = $id("name-sequential").value.trim() || "Scene";
-        var args = ', "' + naming.replace(/"/g, '\\"') + '", "' + String(nameValue).replace(/"/g, '\\"') + '"';
-        callHost("clearToolMarkers(" + args.replace(/^,\s*/, "") + ")", function (r) {
+        callHost("clearToolMarkers(" + jsString(naming) + ", " + jsString(nameValue) + ")", function (r) {
             if (isErr(r)) toast("Clear Markers failed", "error", r); else toast("Clear Markers", "info", r);
         });
     });
@@ -1437,6 +1574,7 @@
             var project = report.project || {};
             var compInfo = report.comp || {};
             lines.push("After Effects " + (host.version || "?") + " (" + (host.language || "?") + ")");
+            lines.push(coreInfo());
             lines.push("Project: " + (project.open ? project.name + " (" + project.items + " items)" : "none"));
             lines.push("Comp: " + (compInfo.active ? compInfo.name + " (" + compInfo.layers + " layers @ " + compInfo.frameRate + " fps)" : "none active"));
             var funcs = host.functions || [];

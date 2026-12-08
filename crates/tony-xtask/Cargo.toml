@@ -1,0 +1,19 @@
+[package]
+name = "tony-xtask"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Build, check, package and install the Tony's Tools CEP panel"
+
+[[bin]]
+name = "xtask"
+path = "src/main.rs"
+
+[dependencies]
+quick-xml = "0.37"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.52"
