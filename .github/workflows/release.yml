@@ -51,11 +51,11 @@ jobs:
 
       - name: Check panel consistency
         shell: pwsh
-        run: cargo xtask check
+        run: cargo run --package tony-xtask -- check
 
       - name: Build native core and runtime zip
         shell: pwsh
-        run: cargo xtask package
+        run: cargo run --package tony-xtask -- package
 
       - name: Download ZXPSignCmd
         if: steps.cert.outputs.have_signing == 'true'
@@ -75,7 +75,7 @@ jobs:
         run: |
           $p12 = Join-Path $env:RUNNER_TEMP 'cert.p12'
           [IO.File]::WriteAllBytes($p12, [Convert]::FromBase64String($env:CERT_P12_BASE64))
-          cargo xtask package --sign --cert $p12 --zxp (Resolve-Path tools/ZXPSignCmd.exe) --output dist
+          cargo run --package tony-xtask -- package --sign --cert $p12 --zxp (Resolve-Path tools/ZXPSignCmd.exe) --output dist
 
       - name: Attach release assets
         uses: softprops/action-gh-release@v2
