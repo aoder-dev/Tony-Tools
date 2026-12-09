@@ -192,7 +192,7 @@ With `.debug` present in the extension folder, open Chrome at `http://localhost:
 | Problem | Likely cause and fix |
 | --- | --- |
 | Panel shows "Not running inside After Effects" | Opened in a normal browser. Install and open it from **Window > Extensions**. |
-| Banner says the native core is unavailable | The `.node` binary is missing, built for another platform/arch, or failed to register. Run `cargo xtask native` on the machine that runs AE and reinstall. |
+| Banner says the native core is unavailable | The `.node` binary is missing, built for another platform/arch, or failed to register. Run `cargo xtask native` on the machine that runs AE and reinstall. If the message starts with "Could not resolve the extension folder", the panel could not read its own folder, so check that it was loaded from the installed extension folder, not from a copied `index.html`. |
 | Status bar says `HOST // OFFLINE` | CEP is present but `ping()` did not answer. Press **Reload Script** and run the self-test. |
 | Panel missing from Window > Extensions | `PlayerDebugMode` is not set, the folder is one level too deep, or AE was not restarted. Run `cargo xtask install --repair`. |
 | A tool says "Still working" | A previous call is still in flight. Wait for it; the host bridge aborts after 20 seconds. |

@@ -19,7 +19,7 @@ Guidance for AI coding agents. Read this before changing code; see `README.md` f
   - `util.rs`: repo root, platform tag, runtime allowlist and forbidden-path rules.
 - `native/<platform>-<arch>/` — built addon; gitignored but shipped. Remove stale platforms before packaging.
 - `index.html` — five-tab panel markup; `js/main.js` wires every control; `css/styles.css` is the dark theme.
-- `js/CSInterface.js` — vendored Adobe CEP shim; do not edit or replace it.
+- `js/CSInterface.js` — hand-written minimal CEP shim (ES5): `evalScript`, host environment, extension id. It has no `getSystemPath`, so `js/core.js` asks `window.__adobe_cep__.getSystemPath` first and falls back to the panel `file://` URL. Do not replace it with Adobe's full CSInterface.
 - `assets/` — README media only; never shipped by `cargo xtask package`.
 - `js/core.js` — ES5 loader/`TonyCore.quote`; expects `native/<platform>-<arch>/tony_core.node`.
 - `jsx/host.jsx` — thin ES3 After Effects DOM bridge. Read state, apply plans, undo groups, locks. No business logic.

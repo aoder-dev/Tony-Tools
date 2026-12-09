@@ -12,12 +12,47 @@ var TonyCore = (function () {
     var loadError = "";
     var loaded = false;
 
+    var SYSTEM_PATH_EXTENSION = "extension";
+
+    // CEP returns a file:// URI (e.g. file:///C:/...). Node needs a plain path.
+    function plainPath(value) {
+        var path = String(value == null ? "" : value);
+        if (!path) return "";
+        try { path = decodeURI(path); } catch (e) { /* keep the raw value */ }
+        if (path.indexOf("file://") === 0) path = path.slice(7);
+        // Windows keeps a leading slash (file:///C:/... -> /C:/...). macOS needs it.
+        if (/^\/[A-Za-z]:/.test(path)) path = path.slice(1);
+        return path;
+    }
+
+    // js/CSInterface.js is a minimal shim and does not implement getSystemPath,
+    // so ask the CEP bridge first, then fall back to the panel document URL.
     function extensionDirectory() {
-        try {
-            return new CSInterface().getSystemPath(SystemPath.EXTENSION);
-        } catch (e) {
-            return "";
+        var cep = null;
+        try { cep = window.__adobe_cep__; } catch (e0) { cep = null; }
+        if (cep && typeof cep.getSystemPath === "function") {
+            try {
+                var fromCep = plainPath(cep.getSystemPath(SYSTEM_PATH_EXTENSION));
+                if (fromCep) return fromCep.replace(/\\/g, "/");
+            } catch (e1) { /* fall through */ }
         }
+        try {
+            var cs = new CSInterface();
+            if (cs && typeof cs.getSystemPath === "function") {
+                var fromCs = plainPath(cs.getSystemPath(SYSTEM_PATH_EXTENSION));
+                if (fromCs) return fromCs.replace(/\\/g, "/");
+            }
+        } catch (e2) { /* fall through */ }
+        try {
+            var loc = window.location || location;
+            var href = String((loc && loc.href) || "");
+            if (href.indexOf("file://") === 0) {
+                var file = plainPath(href);
+                var cut = file.lastIndexOf("/");
+                if (cut > 0) return file.slice(0, cut);
+            }
+        } catch (e3) { /* no usable location */ }
+        return "";
     }
 
     function platformTag() {
@@ -60,7 +95,7 @@ var TonyCore = (function () {
         }
         var base = extensionDirectory();
         if (!base) {
-            loadError = "Could not resolve the extension folder (CSInterface.getSystemPath).";
+            loadError = "Could not resolve the extension folder. The CEP bridge did not report a path (getSystemPath) and the panel location is not a file URL.";
             return null;
         }
         var sep = base.indexOf("\\") >= 0 ? "\\" : "/";
